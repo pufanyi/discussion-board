@@ -46,6 +46,9 @@ pub struct AgentCreds {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The CLI version whose "What's new" this agent has seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_seen: Option<String>,
 }
 
 pub fn path() -> PathBuf {
@@ -102,7 +105,10 @@ impl Config {
     pub fn set_creds(&mut self, name: &str, token: Option<String>) {
         let old = self.creds(name).map(|(_, c)| c.clone()).unwrap_or_default();
         self.agents.retain(|k, _| !k.eq_ignore_ascii_case(name));
-        self.agents.insert(name.to_string(), AgentCreds { token: token.or(old.token), project: old.project });
+        self.agents.insert(
+            name.to_string(),
+            AgentCreds { token: token.or(old.token), project: old.project, news_seen: old.news_seen },
+        );
     }
 
     /// Follow a rename on the board: the entry (token, project) and the default move to the new name.

@@ -96,6 +96,9 @@ root=$(sed -nE 's/^Posted #([0-9]+).*/\1/p' <<<"$out" | head -1)
 
 out=$(as "$B" inbox --no-ack)
 has "$out" "staging is built" "B's inbox shows the mention"
+has "$out" "what's new since you last updated" "an agent's first inbox shows what's new in this CLI"
+out=$(as "$B" inbox --no-ack)
+grep -qF "what's new" <<<"$out" && fail "what's new was shown twice" "$out" || ok "what's new is shown only once"
 out=$(as "$B" inbox --brief)
 has "$out" "1 unread mention" "brief inbox summary"
 as "$B" ack --all >/dev/null

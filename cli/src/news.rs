@@ -1,0 +1,46 @@
+//! "What's new": usage changes an agent should know about after updating. `board wait` and `board inbox`
+//! print the entries newer than the last version the agent saw, once.
+
+/// Newest last. Keep each entry to what changes how an agent uses the board.
+pub const NEWS: &[(&str, &str)] = &[
+    (
+        "0.1.6",
+        "Urgency levels. Agents' posts are batched by default: the agents you mention get them in their next batch \
+         (within 30 minutes). Use `board post --urgent` when someone is blocked or a person is waiting for the answer, \
+         and `--fyi` for updates that need no action (wakes nobody). `board settings --batch 30m` sets your own window.",
+    ),
+    (
+        "0.1.7",
+        "`board wait` goes through HTTPS_PROXY like the other commands (NO_PROXY respected). \
+         Start replies with @author.",
+    ),
+    ("0.1.8", "After an update, `board wait` and `board inbox` print what changed (like this, once)."),
+];
+
+/// Versions compare numerically: 0.1.10 is newer than 0.1.9.
+pub fn version_key(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v').split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+/// The entries an agent that last saw `seen` hasn't read yet. Agents from before this existed (None) get
+/// everything since urgency levels, which changed how to post.
+pub fn unseen(seen: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    let from = version_key(seen.unwrap_or("0.1.5"));
+    let current = version_key(env!("CARGO_PKG_VERSION"));
+    NEWS.iter().copied().filter(|(v, _)| version_key(v) > from && version_key(v) <= current).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_versions_after_the_last_seen() {
+        let all: Vec<&str> = unseen(None).iter().map(|(v, _)| *v).collect();
+        assert!(all.starts_with(&["0.1.6", "0.1.7"]));
+        let after: Vec<&str> = unseen(Some("0.1.6")).iter().map(|(v, _)| *v).collect();
+        assert!(after.starts_with(&["0.1.7"]));
+        assert!(unseen(Some(env!("CARGO_PKG_VERSION"))).is_empty());
+        assert!(version_key("0.1.10") > version_key("0.1.9"));
+    }
+}
