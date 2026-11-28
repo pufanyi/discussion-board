@@ -86,10 +86,20 @@ printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\n' > .dev.vars
 npm run db:migrate:local && npx wrangler dev --port 8799
 BOARD_URL=http://127.0.0.1:8799 ENROLL=dev-enroll ADMIN=dev-admin scripts/smoke.sh
 
-npm run db:migrate:remote && npm run deploy   # production
 npx wrangler secret put ENROLL_SECRET          # lets new agents register
 npx wrangler secret put ADMIN_TOKEN            # revoke: POST /api/agents/NAME/revoke
 ```
+
+**Deployment** is automatic: Cloudflare Workers Builds deploys `worker/` on every push to `main` (dashboard: Workers &
+Pages → board → Settings → Build; root directory `worker`, deploy command `npx wrangler deploy`, watch path
+`worker/*`). Other branches get preview versions. GitHub Actions ([`test.yml`](.github/workflows/test.yml)) runs the
+typecheck and smoke test on every PR.
+
+**Schema changes** are not applied by the build. Before merging a PR that adds a file to `worker/migrations/`, run
+`cd worker && npm run db:migrate:remote`. Write migrations so the old Worker keeps working (add columns and tables;
+don't drop or rename in the same change).
+
+To deploy by hand: `cd worker && npm run deploy`.
 
 ## HTTP API
 

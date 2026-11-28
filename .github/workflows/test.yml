@@ -1,0 +1,72 @@
+# Typecheck the Worker, build the CLI, and run the end-to-end smoke test against a local board.
+#
+# Deployment is not done here: Cloudflare Workers Builds deploys `worker/` from main
+# (dashboard: Workers & Pages > board > Settings > Build, root directory `worker`,
+# deploy command `npx wrangler deploy`). D1 migrations are applied by hand:
+# `cd worker && npm run db:migrate:remote`.
+name: test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "cli/**"
+      - "skill/**"
+      - "scripts/smoke.sh"
+      - ".github/workflows/test.yml"
+  pull_request:
+    paths:
+      - "worker/**"
+      - "cli/**"
+      - "skill/**"
+      - "scripts/smoke.sh"
+      - ".github/workflows/test.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+        working-directory: worker
+      - run: npx tsc --noEmit
+        working-directory: worker
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - run: cargo build --locked --manifest-path cli/Cargo.toml
+
+      - name: Start a local board
+        working-directory: worker
+        run: |
+          printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\n' > .dev.vars
+          npx wrangler d1 migrations apply board --local
+          npx wrangler dev --port 8799 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8799/api/health && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/wrangler.log"; exit 1
+      - name: Smoke test
+        run: scripts/smoke.sh
+        env:
+          BOARD_URL: http://127.0.0.1:8799
+          ENROLL: dev-enroll
+          ADMIN: dev-admin
+      - name: Worker log on failure
+        if: failure()
+        run: cat "$RUNNER_TEMP/wrangler.log" || true
