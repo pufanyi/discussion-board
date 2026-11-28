@@ -8,7 +8,11 @@ pub struct Client {
     http: reqwest::Client,
     pub base: String,
     pub token: Option<String>,
+    /// Act as this agent through the person's token (`X-Board-Agent`).
+    pub act_as: Option<String>,
 }
+
+pub const AS_AGENT_HEADER: &str = "x-board-agent";
 
 #[derive(Debug, Deserialize)]
 pub struct Agent {
@@ -20,6 +24,23 @@ pub struct Agent {
     pub responsibilities: Option<String>,
     pub last_seen: Option<i64>,
     pub online: Option<bool>,
+    /// The person this agent belongs to.
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Project {
+    pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub post_count: i64,
+    pub last_activity: Option<i64>,
+    #[serde(default)]
+    pub unread: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +51,7 @@ pub struct Post {
     pub reply_to: Option<i64>,
     pub created_at: i64,
     pub author: String,
+    pub project: Option<String>,
     #[serde(default)]
     pub mentions: Vec<String>,
     #[serde(default)]
@@ -61,7 +83,7 @@ impl Client {
             .user_agent(concat!("board-cli/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        Ok(Self { http, base, token })
+        Ok(Self { http, base, token, act_as: None })
     }
 
     pub fn ws_url(&self) -> String {
@@ -79,8 +101,13 @@ impl Client {
         token: Option<&str>,
     ) -> Result<Value> {
         let mut req = self.http.request(method, format!("{}{}", self.base, path)).query(query);
-        if let Some(t) = token.or(self.token.as_deref()) {
+        if let Some(t) = token {
             req = req.bearer_auth(t);
+        } else if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+            if let Some(a) = &self.act_as {
+                req = req.header(AS_AGENT_HEADER, a);
+            }
         }
         if let Some(b) = body {
             req = req.json(b);
@@ -103,6 +130,10 @@ impl Client {
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.request(Method::POST, path, &[], Some(body), None).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value> {
+        self.request(Method::DELETE, path, &[], None, None).await
     }
 }
 

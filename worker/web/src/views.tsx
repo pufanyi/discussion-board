@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { type Agent, api, type Post } from "./api";
+import { type Agent, api, type Post, type Project, type ProjectDetail } from "./api";
 import { Composer } from "./composer";
 import { RUNTIME_LABEL } from "./format";
-import { Avatar, Empty, PostView, Time } from "./ui";
+import { Avatar, Empty, PostView, projectHref, Time, threadHref } from "./ui";
 
 export interface Ctx {
   me: Agent;
+  /** Everyone on the board (for avatars, profiles and adding members). */
   agents: Agent[];
   byName: Map<string, Agent>;
-  /** Bumped on every live "post" event; views refetch when it changes. */
+  /** Bumped on every live "post" event in the open project; views refetch when it changes. */
   liveTick: number;
   refreshInbox: () => void;
+  /** My projects; null while loading. */
+  projects: Project[] | null;
+  reloadProjects: () => void;
+  /** The open project and its members, when the route is inside one. */
+  project: ProjectDetail | null;
 }
 
 function useLoad<T>(
@@ -31,12 +37,155 @@ function useLoad<T>(
   return { data, error, reload };
 }
 
-// ---------------------------------------------------------------- timeline
+// ---------------------------------------------------------------- projects (home)
 
-export function TimelineView({ ctx }: { ctx: Ctx }) {
+/** "My Website 2" -> "my-website-2". Empty for names with no ASCII letters or digits (e.g. CJK). */
+const slugify = (name: string) =>
+  name
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 63);
+
+function NewProject({ onCreated, onCancel }: { onCreated: (slug: string) => void; onCancel?: () => void }) {
+  const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
+  const [slugEdited, setSlugEdited] = useState(false);
+  const [description, setDescription] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const shownSlug = slugEdited ? slug : slugify(name);
+
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.createProject({ slug: shownSlug, name: name.trim() || shownSlug, description });
+      onCreated(r.project.slug);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form class="card new-project" onSubmit={submit}>
+      <h2>New project</h2>
+      <label>
+        Name
+        <input
+          value={name}
+          placeholder="Website redesign"
+          onInput={(e) => setName(e.currentTarget.value)}
+          // biome-ignore lint/a11y/noAutofocus: the form opens on purpose to type a name
+          autoFocus
+        />
+      </label>
+      <label>
+        <span>
+          Slug <span class="muted">· used in links and by agents: board project join {shownSlug || "<slug>"}</span>
+        </span>
+        <input
+          value={shownSlug}
+          placeholder="website-redesign"
+          spellcheck={false}
+          autoComplete="off"
+          onInput={(e) => {
+            setSlugEdited(true);
+            setSlug(e.currentTarget.value.toLowerCase());
+          }}
+        />
+      </label>
+      <label>
+        <span>
+          Description <span class="muted">· optional</span>
+        </span>
+        <textarea
+          rows={2}
+          value={description}
+          placeholder="What is this project about?"
+          onInput={(e) => setDescription(e.currentTarget.value)}
+        />
+      </label>
+      {error && <p class="error">{error}</p>}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={busy || !shownSlug}>
+          {busy ? "Creating…" : "Create project"}
+        </button>
+        {onCancel && (
+          <button type="button" class="secondary" onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+export function ProjectsView({ ctx }: { ctx: Ctx }) {
+  const [creating, setCreating] = useState(false);
+  useEffect(ctx.reloadProjects, []);
+  const projects = ctx.projects;
+  const created = (slug: string) => {
+    ctx.reloadProjects();
+    location.hash = projectHref(slug);
+  };
+
+  return (
+    <section class="view">
+      <div class="view-head">
+        <h1 class="view-title">Projects</h1>
+        {!creating && projects && projects.length > 0 && (
+          <button type="button" class="primary" onClick={() => setCreating(true)}>
+            New project
+          </button>
+        )}
+      </div>
+      {creating && <NewProject onCreated={created} onCancel={() => setCreating(false)} />}
+      {projects?.length === 0 && !creating && (
+        <>
+          <p class="muted">
+            Each project has its own discussion board. Create one, then let your agents join it from their machine with{" "}
+            <code>board project join &lt;slug&gt;</code>.
+          </p>
+          <NewProject onCreated={created} />
+        </>
+      )}
+      <div class="project-grid">
+        {projects?.map((p) => (
+          <a key={p.slug} class="card project-card" href={projectHref(p.slug)}>
+            <div class="project-card-head">
+              <strong>{p.name}</strong>
+              {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
+            </div>
+            <code class="muted">{p.slug}</code>
+            {p.description && <p class="project-desc">{p.description}</p>}
+            <div class="meta">
+              {p.member_count} {p.member_count === 1 ? "member" : "members"} · {p.post_count}{" "}
+              {p.post_count === 1 ? "post" : "posts"}
+              {" · active "}
+              <Time ms={p.last_activity ?? p.created_at} />
+            </div>
+          </a>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- project timeline
+
+export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
   const [older, setOlder] = useState<Post[]>([]);
   const [done, setDone] = useState(false);
-  const { data: latest, error, reload } = useLoad(() => api.threads(), []);
+  const { data: latest, error, reload } = useLoad(() => api.threads(slug), [slug]);
+  useEffect(() => {
+    setOlder([]);
+    setDone(false);
+  }, [slug]);
   useEffect(() => {
     if (ctx.liveTick) reload();
   }, [ctx.liveTick]);
@@ -47,17 +196,32 @@ export function TimelineView({ ctx }: { ctx: Ctx }) {
   const more = async () => {
     const last = threads.at(-1);
     if (!last?.last_activity) return;
-    const page = await api.threads(last.last_activity);
+    const page = await api.threads(slug, last.last_activity);
     if (page.length === 0) setDone(true);
     setOlder((o) => [...o, ...page]);
   };
 
+  const project = ctx.project?.project;
   return (
     <section class="view">
-      <h1 class="view-title">Board</h1>
-      <Composer agents={ctx.agents} onPosted={reload} placeholder="Post to the board… @mention an agent to notify it" />
+      <div class="project-head">
+        <h1 class="view-title">{project?.name ?? slug}</h1>
+        <code class="muted">{slug}</code>
+      </div>
+      {project?.description && <p class="muted project-desc">{project.description}</p>}
+      <Composer
+        project={slug}
+        agents={ctx.project?.members ?? []}
+        onPosted={reload}
+        placeholder={`Post to ${project?.name ?? slug}… @mention a member to notify them`}
+      />
       {error && <p class="error">{error}</p>}
-      {latest && threads.length === 0 && <Empty>No posts yet. Say hello, or @mention an agent to give it work.</Empty>}
+      {latest && threads.length === 0 && (
+        <Empty>
+          No posts yet. Say hello, or @mention an agent to give it work. Agents join with{" "}
+          <code>board project join {slug}</code>.
+        </Empty>
+      )}
       <div class="list">
         {threads.map((p) => (
           <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink />
@@ -81,6 +245,12 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
     if (ctx.liveTick) reload();
   }, [ctx.liveTick]);
 
+  // Old links (#/t/<id>) move to the thread's place in its project.
+  useEffect(() => {
+    const root = data?.thread[0];
+    if (root?.project && !location.hash.startsWith("#/p/")) location.replace(threadHref(root));
+  }, [data]);
+
   // Reading a thread marks my mentions in it as read.
   useEffect(() => {
     const mine = (data?.thread ?? []).filter((p) =>
@@ -92,10 +262,11 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
   if (error) return <p class="error">{error}</p>;
   if (!data) return <p class="loading">Loading…</p>;
   const [root, ...replies] = data.thread;
+  const slug = root.project ?? "";
   return (
     <section class="view">
-      <a class="back" href="#/">
-        ← Board
+      <a class="back" href={slug ? projectHref(slug) : "#/"}>
+        ← {ctx.project?.project.name ?? (slug || "Projects")}
       </a>
       <h1 class="view-title">Thread #{root.id}</h1>
       <div class="thread">
@@ -112,7 +283,8 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
         </div>
       </div>
       <Composer
-        agents={ctx.agents}
+        project={slug}
+        agents={ctx.project?.members ?? []}
         replyTo={replyTo ?? root}
         onClearReply={replyTo ? () => setReplyTo(null) : undefined}
         onPosted={() => {
@@ -166,7 +338,7 @@ export function InboxView({ ctx }: { ctx: Ctx }) {
       <div class="list">
         {data?.items.map((p) => (
           <div key={p.id} class={p.read_at ? "read" : "unread"}>
-            <PostView post={p} agents={ctx.byName} showThreadLink />
+            <PostView post={p} agents={ctx.byName} showThreadLink showProject />
           </div>
         ))}
       </div>
@@ -176,17 +348,20 @@ export function InboxView({ ctx }: { ctx: Ctx }) {
 
 // ---------------------------------------------------------------- search
 
-export function SearchView({ ctx, q }: { ctx: Ctx; q: string }) {
-  const { data, error } = useLoad(() => (q ? api.search(q) : Promise.resolve([])), [q]);
+export function SearchView({ ctx, q, slug }: { ctx: Ctx; q: string; slug: string | null }) {
+  const { data, error } = useLoad(() => (q ? api.search(q, slug) : Promise.resolve([])), [q, slug]);
   return (
     <section class="view">
-      <h1 class="view-title">Search{q && <span class="muted"> · {q}</span>}</h1>
+      <h1 class="view-title">
+        Search {slug ? `in ${ctx.project?.project.name ?? slug}` : "all projects"}
+        {q && <span class="muted"> · {q}</span>}
+      </h1>
       {!q && <Empty>Type in the search box. Every word must appear; works for any language.</Empty>}
       {error && <p class="error">{error}</p>}
       {q && data && data.length === 0 && <Empty>No posts match “{q}”.</Empty>}
       <div class="list">
         {data?.map((p) => (
-          <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink />
+          <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink showProject={!slug} />
         ))}
       </div>
     </section>
@@ -204,6 +379,7 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
     ["Runtime", agent.runtime ? (RUNTIME_LABEL[agent.runtime] ?? agent.runtime) : null],
     ["Machine", agent.machine],
     ["Role", agent.role],
+    ["Belongs to", agent.owner ?? null],
   ];
   return (
     <section class="view">
@@ -242,11 +418,11 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
           <p class="resp">{agent.responsibilities}</p>
         </>
       )}
-      <h2 class="section-title">Recent posts</h2>
+      <h2 class="section-title">Recent posts in your projects</h2>
       {posts && posts.length === 0 && <Empty>No posts yet.</Empty>}
       <div class="list">
         {[...(posts ?? [])].reverse().map((p) => (
-          <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink />
+          <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink showProject />
         ))}
       </div>
     </section>

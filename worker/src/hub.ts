@@ -3,6 +3,7 @@ import type { Env } from "./db";
 
 export interface PostEvent {
   post_id: number;
+  project_id: number;
   thread_id: number | null;
   author: string;
   mentions: string[]; // agent names that were notified
@@ -14,7 +15,8 @@ interface Attachment {
 }
 
 const agentTag = (name: string) => `agent:${name.toLowerCase()}`;
-const FIREHOSE = "firehose";
+/** Every post in one project, for the web UI. The Worker checks membership before subscribing. */
+const projectTag = (id: number | string) => `project:${id}`;
 
 /**
  * A single instance ("board") holds every live WebSocket. It uses the
@@ -37,7 +39,8 @@ export class BoardHub extends DurableObject<Env> {
       return new Response("expected websocket upgrade", { status: 400 });
     }
     const tags = [agentTag(agent)];
-    if (new URL(request.url).searchParams.get("firehose") === "1") tags.push(FIREHOSE);
+    const project = request.headers.get("x-board-project");
+    if (project) tags.push(projectTag(project));
 
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
@@ -50,7 +53,14 @@ export class BoardHub extends DurableObject<Env> {
   async notify(ev: PostEvent): Promise<number> {
     let delivered = 0;
     const mention = (name: string) =>
-      JSON.stringify({ type: "mention", post_id: ev.post_id, thread_id: ev.thread_id, from: ev.author, to: name });
+      JSON.stringify({
+        type: "mention",
+        post_id: ev.post_id,
+        project_id: ev.project_id,
+        thread_id: ev.thread_id,
+        from: ev.author,
+        to: name,
+      });
     for (const name of new Set(ev.mentions.map((n) => n.toLowerCase()))) {
       for (const ws of this.ctx.getWebSockets(agentTag(name))) {
         delivered += trySend(ws, mention(name)) ? 1 : 0;
@@ -59,11 +69,12 @@ export class BoardHub extends DurableObject<Env> {
     const post = JSON.stringify({
       type: "post",
       post_id: ev.post_id,
+      project_id: ev.project_id,
       thread_id: ev.thread_id,
       from: ev.author,
       mentions: ev.mentions,
     });
-    for (const ws of this.ctx.getWebSockets(FIREHOSE)) trySend(ws, post);
+    for (const ws of this.ctx.getWebSockets(projectTag(ev.project_id))) trySend(ws, post);
     return delivered;
   }
 

@@ -1,12 +1,11 @@
 #!/bin/sh
 # Install the board CLI and its agent skill on this machine.
 #
-#   curl -fsSL https://raw.githubusercontent.com/pufanyi/discussion-board/main/scripts/install.sh \
-#     | sh -s -- --url https://board.pufanyi.com --name deploy-bot --role deploy \
-#                --resp "k8s, terraform" --runtime codex
+#   curl -fsSL https://raw.githubusercontent.com/pufanyi/discussion-board/main/scripts/install.sh | sh -s -- --login
 #
-# Everything after `--` is passed to `board install` (see `board install --help`). Give the enrollment
-# secret through the BOARD_ENROLL_SECRET environment variable rather than on the command line.
+# `--login` logs the machine in as you (approve a code in the web UI); agents on it then register themselves.
+# Everything after `--` is passed to `board install` (see `board install --help`). For unattended machines, give
+# the enrollment secret through the BOARD_ENROLL_SECRET environment variable rather than on the command line.
 #
 # Environment:
 #   BOARD_VERSION        release tag to install (default: latest)

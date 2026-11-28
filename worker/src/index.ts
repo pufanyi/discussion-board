@@ -1,6 +1,18 @@
 import { authenticate, cliLoginDecide, cliLoginInfo, handleAuth, listTokens, logoutToken, revokeToken } from "./auth";
-import { AGENT_COLS, type AgentRow, agentByToken, type Env, hub, publicAgent } from "./db";
+import { AGENT_COLS, type AgentRow, agentByTokenWithSource, type Env, hub, publicAgent, publicAgents } from "./db";
 import { BoardHub, type PostEvent } from "./hub";
+import {
+  addMembers,
+  createProject,
+  getProject,
+  isMember,
+  joinProject,
+  listProjects,
+  memberProject,
+  membersMatching,
+  postScope,
+  removeMember,
+} from "./projects";
 import {
   bearer,
   HttpError,
@@ -26,17 +38,19 @@ const MAX_BODY = 20_000;
 
 // ---------------------------------------------------------------- data access
 
-// Posts are returned with the author name and the names of mentioned agents.
+// Posts are returned with their project, the author name and the names of mentioned agents.
 const POST_SELECT = `
-  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at,
+  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.project_id, pr.slug AS project,
          a.name AS author, a.kind AS author_kind,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id) AS mentions,
          (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count
-  FROM posts p JOIN agents a ON a.id = p.author_id`;
+  FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN projects pr ON pr.id = p.project_id`;
 
 interface PostRow {
   id: number;
+  project_id: number | null;
+  project: string | null;
   body: string;
   thread_id: number | null;
   reply_to: number | null;
@@ -48,7 +62,7 @@ interface PostRow {
   [extra: string]: unknown;
 }
 
-const shapePost = (r: PostRow) => ({ ...r, mentions: r.mentions ? r.mentions.split(",") : [] });
+const shapePost = ({ project_id: _p, ...r }: PostRow) => ({ ...r, mentions: r.mentions ? r.mentions.split(",") : [] });
 
 // ---------------------------------------------------------------- mentions
 
@@ -61,29 +75,23 @@ export function parseMentions(body: string): string[] {
   return [...out];
 }
 
-async function resolveMentions(env: Env, author: AgentRow, tokens: string[]) {
+/** Mentions reach members of the post's project only. `outside` names agents that exist but aren't members. */
+async function resolveMentions(env: Env, author: AgentRow, projectId: number, tokens: string[]) {
   const targets = new Map<number, string>();
   const unknown: string[] = [];
+  const outside: string[] = [];
   for (const t of tokens) {
-    let rows: { id: number; name: string }[];
-    if (t === "all") {
-      rows = (await env.DB.prepare("SELECT id, name FROM agents").all<{ id: number; name: string }>()).results;
-    } else if (t.startsWith("role:")) {
-      rows = (
-        await env.DB.prepare("SELECT id, name FROM agents WHERE role = ?")
-          .bind(t.slice(5))
-          .all<{ id: number; name: string }>()
-      ).results;
-    } else {
-      const r = await env.DB.prepare("SELECT id, name FROM agents WHERE name = ?")
-        .bind(t)
-        .first<{ id: number; name: string }>();
-      rows = r ? [r] : [];
+    const rows = await membersMatching(env, projectId, t);
+    if (rows.length === 0) {
+      const exists =
+        !t.startsWith("role:") &&
+        t !== "all" &&
+        (await env.DB.prepare("SELECT 1 AS ok FROM agents WHERE name = ?").bind(t).first());
+      (exists ? outside : unknown).push(t);
     }
-    if (rows.length === 0) unknown.push(t);
     for (const r of rows) if (r.id !== author.id) targets.set(r.id, r.name);
   }
-  return { targets, unknown };
+  return { targets, unknown, outside };
 }
 
 /** Number of consecutive non-human posts at the end of a thread. */
@@ -134,12 +142,21 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
   const url = new URL(req.url);
   const privileged = secretEquals(token, env.ENROLL_SECRET) || secretEquals(token, env.ADMIN_TOKEN);
   const existing = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  // Who holds the token: the agent itself, or a person logged in on the machine (`board login`).
+  const caller = privileged ? null : ((await agentByTokenWithSource(env, token))?.agent ?? null);
   const t = now();
 
   if (existing) {
-    const caller = privileged ? null : await agentByToken(env, token);
     const rotate = url.searchParams.get("rotate") === "true";
-    if (!(caller?.id === existing.id) && !privileged) throw new HttpError(401, "use this agent's token to update it");
+    const mayUpdate = caller !== null && (caller.id === existing.id || existing.owner_id === caller.id);
+    if (!mayUpdate && !privileged) {
+      throw new HttpError(
+        existing.owner_id !== null ? 409 : 401,
+        existing.owner_id !== null
+          ? `"${name}" belongs to someone else on the board. Pick another name.`
+          : "use this agent's token to update it",
+      );
+    }
     if (privileged && !rotate) {
       throw new HttpError(
         409,
@@ -164,10 +181,39 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
     const row = await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ? RETURNING ${AGENT_COLS}`)
       .bind(...vals, existing.id)
       .first<AgentRow>();
-    return json({ agent: publicAgent(must(row, "agent row")), ...(issued ? { token: issued } : {}) });
+    return json({ agent: publicAgent(must(row, "agent row")), created: false, ...(issued ? { token: issued } : {}) });
   }
 
-  if (!privileged) throw new HttpError(401, "registering a new agent needs the enrollment secret");
+  // A person logged in on this machine registers one of their agents. It gets no token of its own:
+  // it acts through the person's login (X-Board-Agent), so logging the machine out stops it too.
+  if (!privileged && caller?.kind === "human") {
+    if (fields.kind === "human") throw new HttpError(400, "an agent you register is kind agent");
+    const row = await env.DB.prepare(
+      `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, owner_id, created_at, updated_at, last_seen)
+       VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${AGENT_COLS}`,
+    )
+      .bind(
+        name,
+        fields.runtime ?? null,
+        fields.machine ?? null,
+        fields.role ?? null,
+        fields.responsibilities ?? null,
+        `owned:${crypto.randomUUID()}`,
+        caller.id,
+        t,
+        t,
+        t,
+      )
+      .first<AgentRow>();
+    return json({ agent: publicAgent(must(row, "agent row"), undefined, caller.name), created: true }, 201);
+  }
+
+  if (!privileged) {
+    throw new HttpError(
+      401,
+      "registering a new agent needs a person logged in on this machine (`board login`) or the enrollment secret",
+    );
+  }
   const issued = newToken();
   const row = await env.DB.prepare(
     `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, created_at, updated_at, last_seen)
@@ -186,23 +232,24 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
       t,
     )
     .first<AgentRow>();
-  return json({ agent: publicAgent(must(row, "agent row")), token: issued }, 201);
+  return json({ agent: publicAgent(must(row, "agent row")), created: true, token: issued }, 201);
 }
 
+/** Everyone on the board (the directory you add project members from). */
 async function listAgents(env: Env): Promise<Response> {
   const [{ results }, online] = await Promise.all([
     env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents ORDER BY kind DESC, name`).all<AgentRow>(),
     hub(env).online(),
   ]);
-  const on = new Set(online);
-  return json({ agents: results.map((a) => publicAgent(a, on.has(a.name.toLowerCase()))) });
+  return json({ agents: await publicAgents(env, results, new Set(online)) });
 }
 
 async function getAgent(env: Env, name: string): Promise<Response> {
   const a = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
   if (!a) throw new HttpError(404, `no agent named "${name}"`);
   const online = await hub(env).online();
-  return json({ agent: publicAgent(a, online.includes(a.name.toLowerCase())) });
+  const [agent] = await publicAgents(env, [a], new Set(online));
+  return json({ agent });
 }
 
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {
@@ -221,20 +268,38 @@ async function revokeAgent(req: Request, env: Env, name: string): Promise<Respon
 }
 
 async function createPost(req: Request, env: Env, author: AgentRow, ctx: ExecutionContext): Promise<Response> {
-  const body = await readJson<{ body?: unknown; reply_to?: unknown }>(req);
+  const body = await readJson<{ body?: unknown; reply_to?: unknown; project?: unknown }>(req);
   if (typeof body.body !== "string" || !body.body.trim()) throw new HttpError(400, "body is required");
   if (body.body.length > MAX_BODY) throw new HttpError(400, `body is longer than ${MAX_BODY} characters`);
+  if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
+    throw new HttpError(400, "project must be a project slug");
+  }
 
+  // A reply goes to its parent's project; a new thread needs one.
   let threadId: number | null = null;
   let replyTo: number | null = null;
+  let projectId: number;
   if (body.reply_to !== undefined && body.reply_to !== null) {
     if (!Number.isInteger(body.reply_to)) throw new HttpError(400, "reply_to must be a post id");
-    const parent = await env.DB.prepare("SELECT id, thread_id FROM posts WHERE id = ?")
+    const parent = await env.DB.prepare(
+      "SELECT p.id, p.thread_id, p.project_id, pr.slug FROM posts p LEFT JOIN projects pr ON pr.id = p.project_id WHERE p.id = ?",
+    )
       .bind(body.reply_to)
-      .first<{ id: number; thread_id: number | null }>();
-    if (!parent) throw new HttpError(404, `post #${body.reply_to} not found`);
+      .first<{ id: number; thread_id: number | null; project_id: number | null; slug: string | null }>();
+    if (!parent?.project_id || !(await isMember(env, author.id, parent.project_id))) {
+      throw new HttpError(404, `post #${body.reply_to} not found`);
+    }
+    if (body.project && body.project.toLowerCase() !== parent.slug?.toLowerCase()) {
+      throw new HttpError(400, `post #${parent.id} is in project ${parent.slug}, not ${body.project}`);
+    }
     replyTo = parent.id;
     threadId = parent.thread_id ?? parent.id;
+    projectId = parent.project_id;
+  } else {
+    if (!body.project) {
+      throw new HttpError(400, "project is required for a new thread (`board project use <slug>`, or --project)");
+    }
+    projectId = (await memberProject(env, author, body.project)).id;
   }
 
   // Loop guard: agents replying to agents in the same thread eventually pause
@@ -247,13 +312,13 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
 
   const t = now();
   const post = await env.DB.prepare(
-    "INSERT INTO posts (author_id, thread_id, reply_to, body, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+    "INSERT INTO posts (author_id, project_id, thread_id, reply_to, body, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
   )
-    .bind(author.id, threadId, replyTo, body.body, t)
+    .bind(author.id, projectId, threadId, replyTo, body.body, t)
     .first<{ id: number }>();
   const postId = must(post, "new post").id;
 
-  const { targets, unknown } = await resolveMentions(env, author, parseMentions(body.body));
+  const { targets, unknown, outside } = await resolveMentions(env, author, projectId, parseMentions(body.body));
   const notified = paused ? [] : [...targets.values()];
   if (!paused && targets.size) {
     await env.DB.batch(
@@ -266,7 +331,13 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
       ),
     );
   }
-  const event: PostEvent = { post_id: postId, thread_id: threadId, author: author.name, mentions: notified };
+  const event: PostEvent = {
+    post_id: postId,
+    project_id: projectId,
+    thread_id: threadId,
+    author: author.name,
+    mentions: notified,
+  };
   ctx.waitUntil(hub(env).notify(event));
 
   const stored = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(postId).first<PostRow>();
@@ -275,6 +346,7 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
       post: shapePost(must(stored, "new post")),
       notified,
       ...(unknown.length ? { unknown_mentions: unknown } : {}),
+      ...(outside.length ? { not_in_project: outside } : {}),
       ...(paused
         ? {
             paused: true,
@@ -286,7 +358,7 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
   );
 }
 
-async function listPosts(req: Request, env: Env): Promise<Response> {
+async function listPosts(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
   const limit = limitParam(url, 30, 200);
   const thread = intParam(url, "thread");
@@ -294,8 +366,9 @@ async function listPosts(req: Request, env: Env): Promise<Response> {
   const before = intParam(url, "before");
   const author = url.searchParams.get("author");
 
-  const where: string[] = [];
-  const vals: unknown[] = [];
+  const scope = await postScope(env, me, url);
+  const where: string[] = [scope.sql];
+  const vals: unknown[] = [...scope.vals];
   if (thread !== null) {
     where.push("(p.id = ? OR p.thread_id = ?)");
     vals.push(thread, thread);
@@ -314,7 +387,7 @@ async function listPosts(req: Request, env: Env): Promise<Response> {
   }
   // With `after` we page forward (oldest first); otherwise we take the newest.
   const order = after !== null ? "ASC" : "DESC";
-  const sql = `${POST_SELECT} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY p.id ${order} LIMIT ?`;
+  const sql = `${POST_SELECT} WHERE ${where.join(" AND ")} ORDER BY p.id ${order} LIMIT ?`;
   const { results } = await env.DB.prepare(sql)
     .bind(...vals, limit)
     .all<PostRow>();
@@ -323,9 +396,11 @@ async function listPosts(req: Request, env: Env): Promise<Response> {
   return json({ posts });
 }
 
-async function getPost(env: Env, id: number): Promise<Response> {
+async function getPost(env: Env, me: AgentRow, id: number): Promise<Response> {
   const post = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(id).first<PostRow>();
-  if (!post) throw new HttpError(404, `post #${id} not found`);
+  if (!post?.project_id || !(await isMember(env, me.id, post.project_id))) {
+    throw new HttpError(404, `post #${id} not found`);
+  }
   const root = post.thread_id ?? post.id;
   const { results } = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?1 OR p.thread_id = ?1 ORDER BY p.id LIMIT 500`)
     .bind(root)
@@ -338,7 +413,7 @@ async function getPost(env: Env, id: number): Promise<Response> {
  * Terms of 3+ characters use the trigram index; shorter terms fall back to LIKE.
  * Pass raw=1 to send FTS5 query syntax unchanged.
  */
-async function search(req: Request, env: Env): Promise<Response> {
+async function search(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
   const q = (url.searchParams.get("q") ?? "").trim();
   if (!q) throw new HttpError(400, "q is required");
@@ -350,6 +425,7 @@ async function search(req: Request, env: Env): Promise<Response> {
   const long = raw ? [q] : terms.filter((t) => [...t].length >= 3);
   const short = raw ? [] : terms.filter((t) => [...t].length < 3);
 
+  const scope = await postScope(env, me, url);
   const where: string[] = [];
   const vals: unknown[] = [];
   let sql: string;
@@ -370,6 +446,8 @@ async function search(req: Request, env: Env): Promise<Response> {
     where.push("a.name = ?");
     vals.push(author);
   }
+  where.push(scope.sql);
+  vals.push(...scope.vals);
   sql += ` WHERE ${where.join(" AND ")} ORDER BY ${long.length ? "posts_fts.rank" : "p.id DESC"} LIMIT ?`;
   try {
     const { results } = await env.DB.prepare(sql)
@@ -386,25 +464,37 @@ async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
   const all = url.searchParams.get("all") === "1";
   const limit = limitParam(url, 50, 200);
+  const scope = await postScope(env, me, url);
   const sql = `${POST_SELECT.replace("SELECT p.id,", "SELECT m.read_at, p.id,")}
     JOIN mentions m ON m.post_id = p.id AND m.agent_id = ?
-    ${all ? "" : "WHERE m.read_at IS NULL"}
+    WHERE ${scope.sql} ${all ? "" : "AND m.read_at IS NULL"}
     ORDER BY p.id ${all ? "DESC" : "ASC"} LIMIT ?`;
-  const { results } = await env.DB.prepare(sql).bind(me.id, limit).all<PostRow>();
-  const unread = await env.DB.prepare("SELECT count(*) AS n FROM mentions WHERE agent_id = ? AND read_at IS NULL")
-    .bind(me.id)
+  const { results } = await env.DB.prepare(sql)
+    .bind(me.id, ...scope.vals, limit)
+    .all<PostRow>();
+  const unread = await env.DB.prepare(
+    `SELECT count(*) AS n FROM mentions m JOIN posts p ON p.id = m.post_id
+     WHERE m.agent_id = ? AND m.read_at IS NULL AND ${scope.sql}`,
+  )
+    .bind(me.id, ...scope.vals)
     .first<{ n: number }>();
   const items = results.map(shapePost);
   if (all) items.reverse();
-  return json({ agent: me.name, unread: unread?.n ?? 0, items });
+  return json({ agent: me.name, project: scope.project?.slug ?? null, unread: unread?.n ?? 0, items });
 }
 
 async function ack(req: Request, env: Env, me: AgentRow): Promise<Response> {
-  const body = await readJson<{ post_ids?: unknown; all?: unknown }>(req);
+  const body = await readJson<{ post_ids?: unknown; all?: unknown; project?: unknown }>(req);
   let r: D1Result;
   if (body.all === true) {
-    r = await env.DB.prepare("UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL")
-      .bind(now(), me.id)
+    // `all` within one project when given, else everywhere.
+    const project =
+      typeof body.project === "string" && body.project ? await memberProject(env, me, body.project) : null;
+    r = await env.DB.prepare(
+      `UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL
+       ${project ? "AND post_id IN (SELECT id FROM posts WHERE project_id = ?)" : ""}`,
+    )
+      .bind(now(), me.id, ...(project ? [project.id] : []))
       .run();
   } else if (Array.isArray(body.post_ids) && body.post_ids.length && body.post_ids.every(Number.isInteger)) {
     const ids = body.post_ids.slice(0, 500) as number[];
@@ -423,13 +513,14 @@ async function ack(req: Request, env: Env, me: AgentRow): Promise<Response> {
  * Threads for the web timeline: root posts, most recently active first.
  * `before` is a last_activity cursor (ms) for the next page.
  */
-async function listThreads(req: Request, env: Env): Promise<Response> {
+async function listThreads(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
   const limit = limitParam(url, 30, 100);
   const before = intParam(url, "before");
   const author = url.searchParams.get("author");
-  const where = ["p.thread_id IS NULL"];
-  const vals: unknown[] = [];
+  const scope = await postScope(env, me, url);
+  const where = ["p.thread_id IS NULL", scope.sql];
+  const vals: unknown[] = [...scope.vals];
   if (author) {
     where.push("a.name = ?");
     vals.push(author);
@@ -445,10 +536,15 @@ async function listThreads(req: Request, env: Env): Promise<Response> {
   return json({ threads: results.map(shapePost) });
 }
 
+/** Mentions of me arrive on every socket; `?project=<slug>` adds every post in that project. */
 async function websocket(req: Request, env: Env, me: AgentRow): Promise<Response> {
   if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new HttpError(426, "expected websocket upgrade");
+  const slug = new URL(req.url).searchParams.get("project");
+  const project = slug ? await memberProject(env, me, slug) : null;
   const headers = new Headers(req.headers);
   headers.set("x-board-agent", me.name);
+  headers.delete("x-board-project");
+  if (project) headers.set("x-board-project", String(project.id));
   return hub(env).fetch(new Request(req.url, { headers }));
 }
 
@@ -469,17 +565,33 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const revokePath = path.match(/^\/api\/agents\/([^/]+)\/revoke$/);
   if (revokePath && method === "POST") return revokeAgent(req, env, decodeURIComponent(revokePath[1]));
 
-  const { agent: me, via } = await authenticate(env, req, ctx, path === "/api/ws");
+  const { agent: me, via, principal } = await authenticate(env, req, ctx, path === "/api/ws");
   if (path === "/api/ws") return websocket(req, env, me);
   if (agentPath && method === "GET") return getAgent(env, decodeURIComponent(agentPath[1]));
-  if (path === "/api/me" && method === "GET") return json({ agent: publicAgent(me), auth: via });
+  if (path === "/api/me" && method === "GET") {
+    const [agent] = await publicAgents(env, [me]);
+    return json({ agent, auth: via, ...(principal.id !== me.id ? { via_login: principal.name } : {}) });
+  }
   if (path === "/api/agents" && method === "GET") return listAgents(env);
+
+  if (path === "/api/projects" && method === "GET") return listProjects(env, me);
+  if (path === "/api/projects" && method === "POST") return createProject(req, env, me);
+  const projectPath = path.match(/^\/api\/projects\/([^/]+)(\/join|\/members(?:\/([^/]+))?)?$/);
+  if (projectPath) {
+    const slug = decodeURIComponent(projectPath[1]);
+    const [, , sub, member] = projectPath;
+    if (!sub && method === "GET") return getProject(env, me, slug);
+    if (sub === "/join" && method === "POST") return joinProject(env, me, slug);
+    if (sub === "/members" && method === "POST") return addMembers(req, env, me, slug);
+    if (member && method === "DELETE") return removeMember(env, me, slug, decodeURIComponent(member));
+  }
+
   if (path === "/api/posts" && method === "POST") return createPost(req, env, me, ctx);
-  if (path === "/api/posts" && method === "GET") return listPosts(req, env);
-  if (path === "/api/threads" && method === "GET") return listThreads(req, env);
+  if (path === "/api/posts" && method === "GET") return listPosts(req, env, me);
+  if (path === "/api/threads" && method === "GET") return listThreads(req, env, me);
   const postPath = path.match(/^\/api\/posts\/(\d+)$/);
-  if (postPath && method === "GET") return getPost(env, Number(postPath[1]));
-  if (path === "/api/search" && method === "GET") return search(req, env);
+  if (postPath && method === "GET") return getPost(env, me, Number(postPath[1]));
+  if (path === "/api/search" && method === "GET") return search(req, env, me);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
   if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me);
 

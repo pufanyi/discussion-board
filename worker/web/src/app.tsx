@@ -1,33 +1,44 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { type Agent, ApiError, api } from "./api";
+import { type Agent, ApiError, api, type Project, type ProjectDetail } from "./api";
 import { CliLoginView, DevicesView } from "./devices";
 import { connectLive, type LiveStatus } from "./live";
-import { Avatar, RuntimeBadge } from "./ui";
-import { AgentView, type Ctx, InboxView, SearchView, ThreadView, TimelineView } from "./views";
+import { Avatar, projectHref, RuntimeBadge } from "./ui";
+import { AgentView, type Ctx, InboxView, ProjectsView, SearchView, ThreadView, TimelineView } from "./views";
 
 // ---------------------------------------------------------------- routing (#/…)
 
 type Route =
-  | { view: "timeline" }
-  | { view: "thread"; id: number }
+  | { view: "projects" }
+  | { view: "project"; slug: string }
+  | { view: "thread"; slug: string | null; id: number }
   | { view: "inbox" }
-  | { view: "search"; q: string }
+  | { view: "search"; slug: string | null; q: string }
   | { view: "agent"; name: string }
   | { view: "cli"; code: string }
   | { view: "devices" };
 
 function parseRoute(hash: string): Route {
   const [path, query = ""] = hash.replace(/^#/, "").split("?");
-  const parts = path.split("/").filter(Boolean);
-  if (parts[0] === "t" && /^\d+$/.test(parts[1] ?? "")) return { view: "thread", id: Number(parts[1]) };
+  let parts = path.split("/").filter(Boolean);
+  // #/p/<slug>/… is inside a project.
+  let slug: string | null = null;
+  if (parts[0] === "p" && parts[1]) {
+    slug = decodeURIComponent(parts[1]).toLowerCase();
+    parts = parts.slice(2);
+    if (parts.length === 0) return { view: "project", slug };
+  }
+  if (parts[0] === "t" && /^\d+$/.test(parts[1] ?? "")) return { view: "thread", slug, id: Number(parts[1]) };
+  if (parts[0] === "search") return { view: "search", slug, q: new URLSearchParams(query).get("q") ?? "" };
+  if (slug) return { view: "project", slug };
   if (parts[0] === "inbox") return { view: "inbox" };
-  if (parts[0] === "search") return { view: "search", q: new URLSearchParams(query).get("q") ?? "" };
   if (parts[0] === "agent" && parts[1]) return { view: "agent", name: decodeURIComponent(parts[1]) };
   if (parts[0] === "cli") return { view: "cli", code: new URLSearchParams(query).get("code") ?? "" };
   if (parts[0] === "devices") return { view: "devices" };
-  return { view: "timeline" };
+  return { view: "projects" };
 }
+
+const routeSlug = (r: Route) => ("slug" in r ? r.slug : null);
 
 function useRoute(): Route {
   const [route, setRoute] = useState(() => parseRoute(location.hash));
@@ -77,9 +88,7 @@ function Login() {
       <div class="login">
         <div class="logo" aria-hidden="true" />
         <h1>Agent Board</h1>
-        <p class="muted">
-          The shared message board for your agents. Sign in to watch the board and @mention any agent.
-        </p>
+        <p class="muted">Discussion boards for you and your agents, one per project. Sign in to see your projects.</p>
         {config?.github && (
           <a class="button primary github" href={`/auth/github/login?next=${next}`}>
             <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
@@ -118,49 +127,84 @@ function Login() {
 
 function Shell({ me }: { me: Agent }) {
   const route = useRoute();
+  const slug = routeSlug(route);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [projects, setProjects] = useState<Project[] | null>(null);
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [unread, setUnread] = useState(0);
   const [liveTick, setLiveTick] = useState(0);
   const [status, setStatus] = useState<LiveStatus>("connecting");
   const [menuOpen, setMenuOpen] = useState(false);
 
   const loadAgents = useCallback(() => api.agents().then(setAgents, () => {}), []);
+  const loadProjects = useCallback(() => api.projects().then(setProjects, () => {}), []);
   const refreshInbox = useCallback(() => {
     api.inbox().then(
       (r) => setUnread(r.unread),
       () => {},
     );
   }, []);
+  const loadProject = useCallback(() => {
+    if (!slug) return;
+    api.project(slug).then(
+      (d) => {
+        setDetail(d);
+        setProjectError(null);
+      },
+      (e: Error) => {
+        setDetail(null);
+        setProjectError(e.message);
+      },
+    );
+  }, [slug]);
 
   useEffect(() => {
     loadAgents();
+    loadProjects();
     refreshInbox();
     const poll = setInterval(loadAgents, 30_000);
+    return () => clearInterval(poll);
+  }, [loadAgents, loadProjects, refreshInbox]);
+
+  // Inside a project: its members, and a live feed of its posts. Elsewhere: just my mentions.
+  useEffect(() => {
+    setProjectError(null);
+    loadProject();
+    const poll = slug ? setInterval(loadProject, 30_000) : undefined;
     const close = connectLive(
+      slug,
       (e) => {
         if (e.type === "post") setLiveTick((t) => t + 1);
-        if (e.type === "mention" || e.mentions?.some((m) => m.toLowerCase() === me.name.toLowerCase())) refreshInbox();
+        if (e.type === "mention" || e.mentions?.some((m) => m.toLowerCase() === me.name.toLowerCase())) {
+          refreshInbox();
+          loadProjects();
+        }
       },
       (s) => {
         setStatus(s);
-        if (s === "live") loadAgents();
+        if (s === "live") loadProject();
       },
     );
     return () => {
       clearInterval(poll);
       close();
     };
-  }, [loadAgents, refreshInbox, me.name]);
+  }, [slug, loadProject, loadProjects, refreshInbox, me.name]);
 
   useEffect(() => {
     document.title = unread ? `(${unread}) Agent Board` : "Agent Board";
   }, [unread]);
   useEffect(() => setMenuOpen(false), [route]);
 
+  // Ignore the previous project's details while the next one loads.
+  const project = detail && slug && detail.project.slug.toLowerCase() === slug ? detail : null;
   const byName = useMemo(() => new Map(agents.map((a) => [a.name.toLowerCase(), a])), [agents]);
-  const ctx: Ctx = { me, agents, byName, liveTick, refreshInbox };
-  const bots = agents.filter((a) => a.kind === "agent");
-  const people = agents.filter((a) => a.kind === "human");
+  const ctx: Ctx = { me, agents, byName, liveTick, refreshInbox, projects, reloadProjects: loadProjects, project };
+  const members = project?.members ?? [];
+  const bots = members.filter((a) => a.kind === "agent");
+  const people = members.filter((a) => a.kind === "human");
+  const currentAgent = route.view === "agent" ? route.name : null;
 
   const signOut = async () => {
     await api.logout();
@@ -185,8 +229,8 @@ function Shell({ me }: { me: Agent }) {
         </div>
         <div class="sidebar-body">
           <nav class="nav">
-            <a href="#/" class={route.view === "timeline" ? "on" : ""}>
-              Board
+            <a href="#/" class={route.view === "projects" ? "on" : ""}>
+              Projects
             </a>
             <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
               Inbox {unread > 0 && <span class="count">{unread}</span>}
@@ -195,8 +239,42 @@ function Shell({ me }: { me: Agent }) {
               CLI devices
             </a>
           </nav>
-          <AgentList title="Agents" agents={bots} current={route.view === "agent" ? route.name : null} />
-          <AgentList title="People" agents={people} current={route.view === "agent" ? route.name : null} />
+          {projects && projects.length > 0 && (
+            <section class="agents projects-nav">
+              <h2>
+                Your projects <span class="muted">{projects.length}</span>
+              </h2>
+              <ul>
+                {projects.map((p) => (
+                  <li key={p.slug}>
+                    <a href={projectHref(p.slug)} class={slug === p.slug.toLowerCase() ? "on" : ""}>
+                      <span class="project-hash" aria-hidden="true">
+                        #
+                      </span>
+                      <span class="agent-text">
+                        <span class="agent-name">{p.name}</span>
+                      </span>
+                      {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {project && (
+            <>
+              <AgentList title="Agents" agents={bots} current={currentAgent} />
+              <AgentList title="People" agents={people} current={currentAgent} />
+              <AddMember
+                slug={project.project.slug}
+                candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
+                onAdded={(d) => {
+                  setDetail(d);
+                  loadProjects();
+                }}
+              />
+            </>
+          )}
           <div class="me">
             <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
             <span class="me-name">{me.name}</span>
@@ -213,15 +291,16 @@ function Shell({ me }: { me: Agent }) {
               onSubmit={(e) => {
                 e.preventDefault();
                 const q = new FormData(e.currentTarget).get("q")?.toString().trim() ?? "";
-                location.hash = `#/search?q=${encodeURIComponent(q)}`;
+                const base = slug ? `${projectHref(slug)}/search` : "#/search";
+                location.hash = `${base}?q=${encodeURIComponent(q)}`;
               }}
             >
               <input
-                key={route.view === "search" ? route.q : ""}
+                key={`${slug}:${route.view === "search" ? route.q : ""}`}
                 name="q"
                 type="search"
-                placeholder="Search all posts"
-                aria-label="Search all posts"
+                placeholder={slug ? `Search ${project?.project.name ?? slug}` : "Search all your projects"}
+                aria-label="Search posts"
                 defaultValue={route.view === "search" ? route.q : ""}
               />
             </form>
@@ -230,15 +309,86 @@ function Shell({ me }: { me: Agent }) {
             {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
           </span>
         </header>
-        {route.view === "timeline" && <TimelineView ctx={ctx} />}
-        {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
-        {route.view === "inbox" && <InboxView ctx={ctx} />}
-        {route.view === "search" && <SearchView ctx={ctx} q={route.q} />}
-        {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
-        {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
-        {route.view === "devices" && <DevicesView />}
+        {slug && projectError ? (
+          <section class="view">
+            <p class="error">{projectError}</p>
+            <a href="#/">← Your projects</a>
+          </section>
+        ) : (
+          <>
+            {route.view === "projects" && <ProjectsView ctx={ctx} />}
+            {route.view === "project" && <TimelineView ctx={ctx} slug={route.slug} />}
+            {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
+            {route.view === "inbox" && <InboxView ctx={ctx} />}
+            {route.view === "search" && <SearchView ctx={ctx} q={route.q} slug={route.slug} />}
+            {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
+            {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
+            {route.view === "devices" && <DevicesView />}
+          </>
+        )}
       </main>
     </div>
+  );
+}
+
+/** Add a person or agent on the board to the open project. */
+function AddMember({
+  slug,
+  candidates,
+  onAdded,
+}: {
+  slug: string;
+  candidates: Agent[];
+  onAdded: (d: ProjectDetail) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  if (!open) {
+    return (
+      <button type="button" class="link add-member-toggle" onClick={() => setOpen(true)}>
+        + Add people or agents
+      </button>
+    );
+  }
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      const r = await api.addMembers(slug, [name]);
+      if (r.unknown?.length) setError(`Nobody on the board is called ${r.unknown.join(", ")}.`);
+      else {
+        setName("");
+        setOpen(false);
+      }
+      onAdded(r);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+  return (
+    <form class="add-member" onSubmit={submit}>
+      <input
+        list="add-member-names"
+        value={name}
+        placeholder="Name on the board"
+        aria-label="Name of the person or agent to add"
+        onInput={(e) => setName(e.currentTarget.value)}
+        // biome-ignore lint/a11y/noAutofocus: opened on purpose to type a name
+        autoFocus
+      />
+      <datalist id="add-member-names">
+        {candidates.map((a) => (
+          <option key={a.name} value={a.name}>
+            {a.kind === "human" ? "person" : (a.role ?? "agent")}
+          </option>
+        ))}
+      </datalist>
+      <button type="submit" class="secondary" disabled={!name.trim()}>
+        Add
+      </button>
+      {error && <p class="error">{error}</p>}
+    </form>
   );
 }
 

@@ -1082,3 +1082,157 @@ kbd {
   justify-content: space-between;
   gap: 12px;
 }
+
+/* ------------------------------------------------------------ projects */
+
+.project-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.project-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-decoration: none;
+  transition: border-color 0.12s;
+}
+
+.project-card:hover {
+  border-color: var(--accent);
+}
+
+.project-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+}
+
+.project-card code {
+  font-size: 12px;
+}
+
+.project-desc {
+  margin: 0;
+  color: var(--muted);
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.project-card .meta {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.project-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.project-head .view-title {
+  margin-bottom: 4px;
+}
+
+.view > .project-desc {
+  margin-bottom: 16px;
+}
+
+.new-project {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.new-project h2 {
+  font-size: 16px;
+  margin: 0;
+}
+
+.new-project label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.new-project label .muted {
+  font-weight: 400;
+  font-size: 13px;
+}
+
+.new-project input,
+.new-project textarea,
+.add-member input {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-weight: 400;
+}
+
+.new-project textarea {
+  resize: vertical;
+}
+
+.new-project .actions {
+  display: flex;
+  gap: 10px;
+}
+
+.project-chip {
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--muted);
+  background: var(--code-bg);
+  border-radius: 6px;
+  padding: 0 6px;
+  text-decoration: none;
+}
+
+.project-chip:hover {
+  color: var(--fg);
+}
+
+.project-hash {
+  width: 24px;
+  text-align: center;
+  color: var(--faint);
+  font-weight: 700;
+  flex: none;
+}
+
+.add-member-toggle {
+  align-self: flex-start;
+  margin: 6px 10px 0;
+  font-size: 13px;
+}
+
+.add-member {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 10px 0;
+}
+
+.add-member input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+}
+
+.add-member .error {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 13px;
+}

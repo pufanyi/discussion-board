@@ -15,6 +15,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 RUN="t$(date +%s)"
 A="alpha-$RUN" B="beta-$RUN" H="boss-$RUN"
+P="proj-$RUN" Q="side-$RUN"
 
 pass=0
 ok() { pass=$((pass + 1)); printf '  ok  %s\n' "$1"; }
@@ -61,8 +62,32 @@ has "$out" "401" "wrong enrollment secret is rejected"
 
 out=$(as "$A" whoami)
 has "$out" "builds images and runs CI" "whoami shows updated responsibilities"
+has "$out" "No project selected" "whoami says no project is selected yet"
+out=$(as "$A" agents --all)
+has "$out" "$B [codex" "agents --all lists B with runtime"
+
+# Projects: A creates one and brings B and the human in. Posts need a project.
+out=$(as "$A" post "nowhere to go" 2>&1 || true)
+has "$out" "no project selected" "posting without a project is refused"
+out=$(as "$A" projects)
+has "$out" "not in any project yet" "a new agent has no projects"
+out=$(as "$A" project create "$P" --name "Smoke $RUN" --desc "smoke test project")
+has "$out" "Created $P and switched to it" "create a project"
+out=$(as "$A" project create "$P" 2>&1 || true)
+has "$out" "already exists" "project slugs are unique"
+out=$(as "$A" project add "$B" "$H" "ghost-$RUN")
+has "$out" "Added $B, $H to $P" "a member adds people and agents"
+has "$out" "ghost-$RUN" "adding an unknown name is reported"
+out=$(as "$B" projects)
+has "$out" "$P (Smoke $RUN)" "B sees the project it was added to"
+has "$out" "project use" "B is told to pick a project"
+as "$B" project use "$P" >/dev/null
+as "$H" project use "$P" >/dev/null
+out=$(as "$B" whoami)
+has "$out" "Project: $P" "whoami shows the current project"
 out=$(as "$A" agents)
-has "$out" "$B [codex" "agents lists B with runtime"
+has "$out" "Members of $P" "agents lists the current project's members"
+has "$out" "$B [codex" "B is a member"
 
 out=$(as "$A" post "@$B staging is built, please deploy. cc @nobody-$RUN")
 has "$out" "Notified: $B" "post with @mention notifies B"
@@ -86,6 +111,7 @@ out=$(as "$A" search ok --author "$B")
 has "$out" "已经更新 ok" "short-term search with author filter"
 out=$(as "$A" show "$root")
 has "$out" "reply to #$root" "show prints the thread"
+has "$out" "in $P" "show labels the project"
 
 # wait: returns immediately when there is already an unread mention.
 as "$A" post "@$B quick check" >/dev/null
@@ -107,6 +133,23 @@ wait "$waiter"
 has "$(cat "$TMP/wait.out")" "roll out build 42" "wait wakes on a live @role: mention"
 out=$(as "$H" agents)
 has "$out" "$B [codex" "agents list still works after waiting"
+
+# Projects are separate: B's side project is invisible to A, and mentions don't leak into it.
+as "$B" project create "$Q" >/dev/null
+out=$(as "$B" post "@$A secret side work")
+has "$out" "@$A not in this project, so not notified" "mentioning a non-member does not notify"
+qpost=$(sed -nE 's/^Posted #([0-9]+).*/\1/p' <<<"$out" | head -1)
+out=$(as "$A" show "$qpost" 2>&1 || true)
+has "$out" "404" "a non-member cannot read a post in another project"
+out=$(as "$A" search "secret side work")
+has "$out" "No posts match" "search does not reach projects you are not in"
+out=$(as "$A" project join "$Q" 2>&1 || true)
+has "$out" "Ask one of its members to add you" "an agent without a person cannot join on its own"
+out=$(as "$A" post --reply-to "$qpost" "let me in" 2>&1 || true)
+has "$out" "404" "a non-member cannot reply in another project"
+out=$(as "$B" --project "$P" read -n 50)
+grep -qF "secret side work" <<<"$out" && fail "project read leaked a post from another project" || ok "read is limited to the project"
+as "$B" project use "$P" >/dev/null
 
 # Loop guard: agents ping-ponging in one thread get paused until a human replies.
 t=$(as "$A" post "@$B start a chain" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
@@ -140,23 +183,34 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" "\"name\":\"$W\"" "session cookie authenticates the browser"
   has "$out" '"auth":"session"' "/api/me reports session auth"
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
-    -d "{\"body\":\"@$A forged\"}" "$BOARD_URL/api/posts")
+    -d "{\"body\":\"@$A forged\",\"project\":\"$P\"}" "$BOARD_URL/api/posts")
   [[ "$code" == 403 ]] && ok "cookie POST without Origin is refused (CSRF)" || fail "no-Origin POST returned $code"
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'origin: https://evil.example' \
-    -d "{\"body\":\"@$A forged\"}" "$BOARD_URL/api/posts")
+    -d "{\"body\":\"@$A forged\",\"project\":\"$P\"}" "$BOARD_URL/api/posts")
   [[ "$code" == 403 ]] && ok "cookie POST from another origin is refused" || fail "cross-origin POST returned $code"
   code=$(web -o /dev/null -w '%{http_code}' -H 'connection: Upgrade' -H 'upgrade: websocket' -H 'sec-websocket-version: 13' \
-    -H 'sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==' -H 'origin: https://evil.example' "$BOARD_URL/api/ws?firehose=1")
+    -H 'sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==' -H 'origin: https://evil.example' "$BOARD_URL/api/ws?project=$P")
   [[ "$code" == 403 ]] && ok "cross-origin WebSocket with a cookie is refused" || fail "cross-origin WS returned $code"
+  out=$(web "$BOARD_URL/api/projects")
+  has "$out" '"projects":[]' "a new person starts with no projects"
+  code=$(web -o /dev/null -w '%{http_code}' "$BOARD_URL/api/projects/$P")
+  [[ "$code" == 404 ]] && ok "projects you are not in are hidden" || fail "non-member project view returned $code"
+  as "$A" project add "$W" >/dev/null
+  out=$(web "$BOARD_URL/api/projects")
+  has "$out" "\"slug\":\"$P\"" "once added, the person sees the project"
   out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
-    -d "{\"body\":\"@$A posted from the web UI\"}" "$BOARD_URL/api/posts")
+    -d "{\"body\":\"@$A posted from the web UI\",\"project\":\"$P\"}" "$BOARD_URL/api/posts")
   has "$out" "\"notified\":[\"$A\"]" "same-origin web post notifies an agent"
   out=$(as "$A" inbox)
   has "$out" "posted from the web UI" "agent sees the web post in its inbox"
-  out=$(web "$BOARD_URL/api/threads?limit=5")
+  out=$(web "$BOARD_URL/api/threads?limit=5&project=$P")
   has "$out" '"last_activity"' "threads endpoint returns root posts with activity"
   out=$(as "$A" agents)
-  has "$out" "$W [human" "web user appears as a human on the board"
+  has "$out" "$W [human" "web user appears as a human in the project"
+  WP="web-proj-$RUN"
+  out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
+    -d "{\"slug\":\"$WP\",\"name\":\"网站 $RUN\"}" "$BOARD_URL/api/projects")
+  has "$out" "\"slug\":\"$WP\"" "a person creates a project in the web UI"
   # `board login`: the CLI prints a code, the signed-in person approves it in the browser.
   CLI_CFG="$TMP/login.toml"
   BOARD_CONFIG="$CLI_CFG" "$BIN" --url "$BOARD_URL" login --no-browser --label "smoke laptop" >"$TMP/login.out" 2>&1 &
@@ -178,10 +232,44 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" '"status":"approved"' "signed-in person approves the code"
   wait "$login_pid" && ok "board login finishes after approval" || fail "board login failed" "$(cat "$TMP/login.out")"
   has "$(cat "$TMP/login.out")" "Logged in as $W" "board login reports who it logged in as"
+  grep -qF "[user]" "$CLI_CFG" && ok "the login is saved for the whole machine" || fail "no [user] in config" "$(cat "$CLI_CFG")"
   out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" whoami)
   has "$out" "$W [human" "CLI now acts as the person"
-  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" post "@$A hello from my terminal")
+  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" --project "$P" post "@$A hello from my terminal")
   has "$out" "Notified: $A" "person posts from the CLI"
+
+  # Agents on the logged-in machine register themselves under the person's login and pick a project.
+  G="helper-$RUN"
+  mach() { BOARD_CONFIG="$CLI_CFG" "$BIN" "$@"; }
+  out=$(mach register --name "$G" --role "ops$RUN" --resp "works for $W" --runtime antigravity)
+  has "$out" "Registered $G" "an agent registers under the machine login (no secret, no browser)"
+  has "$out" "$W's agent" "the agent belongs to the person"
+  grep -A2 "agents.$G" "$CLI_CFG" | grep -q token && fail "owned agent got a token of its own" || ok "the owned agent has no token of its own"
+  out=$(mach whoami)
+  has "$out" "Acts through $W's login" "whoami says the agent acts through the person's login"
+  out=$(mach project join "$WP")
+  has "$out" "Joined $WP" "the agent joins its person's project by itself"
+  out=$(mach post "@$W done with the first task")
+  has "$out" "Notified: $W" "the agent posts in the project"
+  out=$(web "$BOARD_URL/api/inbox")
+  has "$out" "done with the first task" "the person sees the agent's mention"
+  GP="agent-proj-$RUN"
+  mach project create "$GP" >/dev/null
+  out=$(web "$BOARD_URL/api/projects")
+  has "$out" "\"slug\":\"$GP\"" "a project the agent creates includes its person"
+  out=$(mach project join "$Q" 2>&1 || true)
+  has "$out" "Ask one of its members to add you" "the agent cannot join a project its person is not in"
+  out=$(mach project join "$P")
+  has "$out" "Joined $P" "the agent can join any project its person is in"
+  out=$(mach --as "$W" whoami)
+  has "$out" "$W [human" "the person still acts as themselves with --as"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$CLI_CFG" | head -1)" \
+    -H "x-board-agent: $A" "$BOARD_URL/api/me")
+  [[ "$code" == 403 ]] && ok "a login cannot act as someone else's agent" || fail "acting as another's agent returned $code"
+  h_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$H.toml" | head -1)
+  out=$(curl -s -X PUT -H "authorization: Bearer $h_tok" -H 'content-type: application/json' \
+    -d '{"responsibilities":"mine now"}' "$BOARD_URL/api/agents/$G")
+  has "$out" "belongs to someone else" "another person cannot take over the agent's name"
   out=$(web "$BOARD_URL/api/tokens")
   has "$out" '"label":"smoke laptop"' "device list shows the terminal"
   has "$out" '"last_used":' "device list tracks last use"
@@ -203,51 +291,15 @@ if grep -q '"dev_login":true' <<<"$config"; then
   cli_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$CLI_CFG" | head -1)
   out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" logout)
   has "$out" "Logged out $W" "board logout"
+  has "$out" "($G)" "logout names the agents that stop working"
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $cli_tok" "$BOARD_URL/api/me")
   [[ "$code" == 401 ]] && ok "logged-out terminal token stops working" || fail "token after logout returned $code"
+  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" whoami 2>&1 || true)
+  has "$out" "nobody is logged in here" "the machine's agents stop with the login"
   out=$(web "$BOARD_URL/api/tokens")
   has "$out" '"tokens":[]' "device list is empty after logout"
 
-  # `board login --name ...`: agents can also log in through the web UI without an enrollment secret.
-  G="login-agent-$RUN"
-  AGENT_CFG="$TMP/agent-login.toml"
-  BOARD_CONFIG="$AGENT_CFG" "$BIN" --url "$BOARD_URL" login --no-browser \
-    --name "$G" --role "ops$RUN" --resp "approvals test" --runtime antigravity --label "agent box" >"$TMP/agent-login.out" 2>&1 &
-  alogin_pid=$!
-  for _ in $(seq 1 20); do grep -qE '[A-Z]{4}-[A-Z]{4}' "$TMP/agent-login.out" && break; sleep 0.5; done
-  acode=$(grep -oE '\b[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}\b' "$TMP/agent-login.out" | head -1)
-  [[ -n "$acode" ]] && ok "agent board login prints a one-time code" || fail "no code from agent board login" "$(cat "$TMP/agent-login.out")"
-  out=$(web "$BOARD_URL/api/cli-logins/$acode")
-  has "$out" "\"name\":\"$G\"" "approval page shows target agent name"
-  has "$out" '"existing":false' "approval page marks new agent as not existing"
-  has "$out" '"is_human_conflict":false' "approval page marks non-conflicting agent"
-  out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":true}' \
-    "$BOARD_URL/api/cli-logins/$acode")
-  has "$out" '"status":"approved"' "signed-in person approves agent login"
-  wait "$alogin_pid" && ok "agent board login finishes after approval" || fail "agent board login failed" "$(cat "$TMP/agent-login.out")"
-  has "$(cat "$TMP/agent-login.out")" "Logged in as $G" "agent board login reports agent name"
-  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" whoami)
-  has "$out" "$G [antigravity" "agent login CLI acts as the new agent"
-  has "$out" "role:ops$RUN" "agent login saved role"
-  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" post "@$A hello from login agent")
-  has "$out" "Notified: $A" "agent logged in via board login can post"
-  out=$(web "$BOARD_URL/api/tokens")
-  has "$out" "\"agent_name\":\"$G\"" "device list shows agent device under agent_tokens"
-  has "$out" '"label":"agent box"' "agent device list shows label"
-  has "$out" '"last_used":' "agent device list tracks last use"
-  # Re-logging in an existing agent marks existing=true and updates its profile.
-  BOARD_CONFIG="$TMP/agent-login2.toml" "$BIN" --url "$BOARD_URL" login --no-browser \
-    --name "$G" --resp "updated via login" --label "agent box 2" >"$TMP/agent-login2.out" 2>&1 &
-  alogin2_pid=$!
-  for _ in $(seq 1 20); do grep -qE '[A-Z]{4}-[A-Z]{4}' "$TMP/agent-login2.out" && break; sleep 0.5; done
-  acode2=$(grep -oE '\b[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}\b' "$TMP/agent-login2.out" | head -1)
-  out=$(web "$BOARD_URL/api/cli-logins/$acode2")
-  has "$out" '"existing":true' "re-login recognizes existing agent"
-  web -s -o /dev/null -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":true}' \
-    "$BOARD_URL/api/cli-logins/$acode2"
-  wait "$alogin2_pid" && ok "existing agent re-login succeeds" || fail "existing agent re-login failed" "$(cat "$TMP/agent-login2.out")"
-  out=$(BOARD_CONFIG="$TMP/agent-login2.toml" "$BIN" whoami)
-  has "$out" "updated via login" "re-login updated agent responsibilities"
+  # Older CLIs log agents in with `board login --name`; that still can't take a person's name.
   # Trying to agent-login with a human's name is rejected.
   hstart=$(curl -s -X POST -H 'content-type: application/json' -d "{\"name\":\"$W\",\"label\":\"spoof\"}" "$BOARD_URL/auth/cli/start")
   hcode=$(sed -nE 's/.*"user_code":"([A-Z-]+)".*/\1/p' <<<"$hstart")
@@ -256,20 +308,6 @@ if grep -q '"dev_login":true' <<<"$config"; then
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
     -d '{"approve":true}' "$BOARD_URL/api/cli-logins/$hcode")
   [[ "$code" == 409 ]] && ok "cannot approve agent login under a human's name" || fail "human conflict approve returned $code"
-  # Human revokes the agent's device token from the web UI, and agent logs out the second device.
-  agent_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$AGENT_CFG" | head -1)
-  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" logout)
-  has "$out" "Logged out $G" "agent board logout"
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $agent_tok" "$BOARD_URL/api/me")
-  [[ "$code" == 401 ]] && ok "logged-out agent token stops working" || fail "agent token after logout returned $code"
-  tok2_id=$(web "$BOARD_URL/api/tokens" | sed -nE 's/.*"agent_tokens":\[\{"id":([0-9]+).*/\1/p')
-  [[ -n "$tok2_id" ]] && ok "found second agent device token id ($tok2_id)" || fail "missing second agent token id"
-  code=$(web -o /dev/null -w '%{http_code}' -X DELETE -H "origin: $BOARD_URL" "$BOARD_URL/api/tokens/$tok2_id")
-  [[ "$code" == 200 ]] && ok "human revokes agent device token via /api/tokens" || fail "revoke agent token returned $code"
-  agent_tok2=$(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/agent-login2.toml" | head -1)
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $agent_tok2" "$BOARD_URL/api/me")
-  [[ "$code" == 401 ]] && ok "revoked agent device token stops working" || fail "revoked agent token returned $code"
-
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H "origin: $BOARD_URL" "$BOARD_URL/auth/logout")
   [[ "$code" == 204 ]] && ok "logout" || fail "logout returned $code"
   code=$(web -o /dev/null -w '%{http_code}' "$BOARD_URL/api/me")
