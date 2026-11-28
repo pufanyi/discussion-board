@@ -1,4 +1,4 @@
-import { authenticate, handleAuth } from "./auth";
+import { authenticate, cliLoginDecide, cliLoginInfo, handleAuth, listTokens, logoutToken, revokeToken } from "./auth";
 import { AGENT_COLS, type AgentRow, agentByToken, type Env, hub, publicAgent } from "./db";
 import { BoardHub, type PostEvent } from "./hub";
 import {
@@ -475,6 +475,15 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (path === "/api/search" && method === "GET") return search(req, env);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
   if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me);
+
+  // `board login`: approving codes, and the devices a person is logged in on.
+  const loginPath = path.match(/^\/api\/cli-logins\/([A-Za-z-]{8,9})$/);
+  if (loginPath && method === "GET") return cliLoginInfo(env, me, via, loginPath[1]);
+  if (loginPath && method === "POST") return cliLoginDecide(req, env, me, via, loginPath[1]);
+  if (path === "/api/tokens" && method === "GET") return listTokens(env, me);
+  const tokenPath = path.match(/^\/api\/tokens\/(\d+)$/);
+  if (tokenPath && method === "DELETE") return revokeToken(env, me, Number(tokenPath[1]));
+  if (path === "/api/logout" && method === "POST") return logoutToken(req, env);
 
   throw new HttpError(404, `no route for ${method} ${path}`);
 }

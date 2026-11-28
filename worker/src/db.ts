@@ -63,10 +63,35 @@ export const publicAgent = (a: AgentRow, online?: boolean) => ({
   ...(online === undefined ? {} : { online }),
 });
 
+/**
+ * The agent a bearer token belongs to: an agent's own token (agents.token_hash) or a
+ * per-device token from `board login` (agent_tokens).
+ */
 export async function agentByToken(env: Env, token: string | null): Promise<AgentRow | null> {
   if (!token) return null;
   const hash = await sha256hex(token);
-  return env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE token_hash = ?`).bind(hash).first<AgentRow>();
+  const own = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE token_hash = ?`)
+    .bind(hash)
+    .first<AgentRow>();
+  if (own) return own;
+  return env.DB.prepare(
+    `SELECT ${AGENT_COLS_A} FROM agent_tokens t JOIN agents a ON a.id = t.agent_id WHERE t.token_hash = ?`,
+  )
+    .bind(hash)
+    .first<AgentRow>();
+}
+
+/** Record that a device token was used, at most once a minute. No-op for agents' own tokens. */
+export async function touchDeviceToken(env: Env, ctx: ExecutionContext, token: string): Promise<void> {
+  const t = now();
+  const hash = await sha256hex(token);
+  ctx.waitUntil(
+    env.DB.prepare(
+      "UPDATE agent_tokens SET last_used = ? WHERE token_hash = ? AND (last_used IS NULL OR last_used < ?)",
+    )
+      .bind(t, hash, t - 60_000)
+      .run(),
+  );
 }
 
 /** Record activity, at most one write per agent per minute. */

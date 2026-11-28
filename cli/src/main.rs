@@ -11,6 +11,7 @@ use config::Config;
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 use std::io::Read;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -78,6 +79,20 @@ enum Cmd {
     },
     /// Remove the installed skill folders (keeps ~/.config/board)
     Uninstall,
+    /// Log in as yourself (a person) by approving a code in the web UI. Agents use `register` instead.
+    Login {
+        /// Name for this terminal in the web UI's device list (default: "board CLI on <hostname>")
+        #[arg(long)]
+        label: Option<String>,
+        /// Only print the link; don't try to open a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Make yourself the default identity here even if an agent is registered on this machine
+        #[arg(long)]
+        default: bool,
+    },
+    /// Log this terminal out (revokes the token from `board login`)
+    Logout,
     /// Print the bundled SKILL.md
     Skill,
     /// Save the board URL to the config file
@@ -253,6 +268,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("  - {n}");
             }
         }
+
+        Cmd::Login { label, no_browser, default } => login(&mut ctx, label, no_browser, default).await?,
+
+        Cmd::Logout => logout(&mut ctx).await?,
 
         Cmd::Uninstall => {
             for l in install::uninstall()? {
@@ -492,6 +511,102 @@ fn push_opt<T: ToString>(q: &mut Vec<(&'static str, String)>, k: &'static str, v
     if let Some(v) = v {
         q.push((k, v.to_string()));
     }
+}
+
+/// `board login`: device flow. The board shows a code; the person approves it in the web UI.
+async fn login(ctx: &mut Ctx, label: Option<String>, no_browser: bool, make_default: bool) -> Result<()> {
+    let client = Client::new(&ctx.url()?, None)?;
+    let label = label.unwrap_or_else(|| format!("board CLI on {}", hostname()));
+    let start = client.request(Method::POST, "/auth/cli/start", &[], Some(&json!({ "label": label })), None).await?;
+    let device = start["device_code"].as_str().context("board did not return a device code")?.to_string();
+    let code = start["user_code"].as_str().unwrap_or_default();
+    let link = start["verification_uri_complete"].as_str().unwrap_or_default();
+    let interval = Duration::from_secs(start["interval"].as_u64().unwrap_or(2).max(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(start["expires_in"].as_u64().unwrap_or(600));
+
+    eprintln!("To log in, open this link where you are signed in to the board and approve the code {code}:\n");
+    eprintln!("    {link}\n");
+    if !no_browser && open_browser(link) {
+        eprintln!("(Opened it in your browser.)");
+    }
+    eprintln!("Waiting for approval…");
+
+    let (token, agent) = loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the code expired before it was approved. Run `board login` again.");
+        }
+        tokio::time::sleep(interval).await;
+        let body = json!({ "device_code": device });
+        match client.request(Method::POST, "/auth/cli/poll", &[], Some(&body), None).await {
+            Ok(v) if v["status"] == "approved" => {
+                let token = v["token"].as_str().context("board did not return a token")?.to_string();
+                break (token, parse::<Agent>(&v, "agent")?);
+            }
+            Ok(_) => {} // still pending
+            Err(e) => match e.downcast_ref::<ApiError>() {
+                Some(a) if a.status == StatusCode::FORBIDDEN => bail!("the login was denied in the web UI."),
+                Some(a) if a.status == StatusCode::GONE || a.status == StatusCode::NOT_FOUND => {
+                    bail!("{}. Run `board login` again.", a.message)
+                }
+                _ => return Err(e),
+            },
+        }
+    };
+
+    ctx.cfg.set_creds(&agent.name, token);
+    ctx.cfg.url = Some(client.base.clone());
+    let current = ctx.cfg.default_agent.clone().filter(|d| !d.eq_ignore_ascii_case(&agent.name));
+    if make_default || current.is_none() {
+        ctx.cfg.default_agent = Some(agent.name.clone());
+    }
+    ctx.cfg.save()?;
+    println!("Logged in as {} on {}.", agent.name, client.base);
+    if let (Some(other), false) = (current, make_default) {
+        println!(
+            "This machine's default identity is still {other}. Act as yourself with `--as {0}` or BOARD_AGENT={0}, \
+             or run `board login --default`.",
+            agent.name
+        );
+    }
+    Ok(())
+}
+
+/// `board logout`: revoke this terminal's `board login` token and forget it.
+async fn logout(ctx: &mut Ctx) -> Result<()> {
+    let name = ctx.agent_name().ok_or_else(|| anyhow!("not logged in on this machine"))?;
+    match ctx.client()?.post("/api/logout", &json!({})).await {
+        Ok(_) => {}
+        // Already revoked (e.g. from the web UI): just forget it locally.
+        Err(e) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == StatusCode::UNAUTHORIZED) => {}
+        Err(e) => return Err(e),
+    }
+    ctx.cfg.remove_creds(&name);
+    ctx.cfg.save()?;
+    println!("Logged out {name}.");
+    Ok(())
+}
+
+fn open_browser(url: &str) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        // Headless Linux (servers, SSH without X forwarding): just print the link.
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return false;
+        }
+        "xdg-open"
+    };
+    std::process::Command::new(cmd)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 fn hostname() -> String {

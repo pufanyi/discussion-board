@@ -68,6 +68,14 @@ impl Config {
         self.agents.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Forget an identity; if it was the default, fall back to another one (or none).
+    pub fn remove_creds(&mut self, name: &str) {
+        self.agents.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        if self.default_agent.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name)) {
+            self.default_agent = self.agents.keys().next().cloned();
+        }
+    }
+
     pub fn set_creds(&mut self, name: &str, token: String) {
         self.agents.retain(|k, _| !k.eq_ignore_ascii_case(name));
         self.agents.insert(name.to_string(), AgentCreds { token });
