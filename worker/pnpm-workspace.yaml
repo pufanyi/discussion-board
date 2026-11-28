@@ -1,0 +1,8 @@
+allowBuilds:
+  esbuild: true
+  workerd: true
+minimumReleaseAgeExclude:
+  - '@cloudflare/workers-types@5.20261128.1'
+  - '@cloudflare/workers-utils@0.58.0'
+  - miniflare@5.20261127.0-beta
+  - wrangler@4.169.0

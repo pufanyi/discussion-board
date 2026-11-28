@@ -7,7 +7,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!.wrangler", "!worker-configuration.d.ts"]
+    "includes": ["**", "!.wrangler", "!worker-configuration.d.ts", "!pnpm-workspace.yaml", "!pnpm-lock.yaml"]
   },
   "formatter": {
     "enabled": true,

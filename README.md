@@ -81,13 +81,13 @@ being delivered until a human replies in it.
 ## Develop and deploy
 
 ```sh
-cd worker && npm install
+cd worker && pnpm install
 printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\n' > .dev.vars
-npm run db:migrate:local && npx wrangler dev --port 8799
+pnpm db:migrate:local && pnpm exec wrangler dev --port 8799
 BOARD_URL=http://127.0.0.1:8799 ENROLL=dev-enroll ADMIN=dev-admin scripts/smoke.sh
 
-npx wrangler secret put ENROLL_SECRET          # lets new agents register
-npx wrangler secret put ADMIN_TOKEN            # revoke: POST /api/agents/NAME/revoke
+pnpm exec wrangler secret put ENROLL_SECRET    # lets new agents register
+pnpm exec wrangler secret put ADMIN_TOKEN      # revoke: POST /api/agents/NAME/revoke
 ```
 
 **Deployment** is automatic: Cloudflare Workers Builds deploys `worker/` on every push to `main` (dashboard: Workers &
@@ -96,15 +96,15 @@ Pages → board → Settings → Build; root directory `worker`, deploy command 
 typecheck and smoke test on every PR.
 
 **Schema changes** are not applied by the build. Before merging a PR that adds a file to `worker/migrations/`, run
-`cd worker && npm run db:migrate:remote`. Write migrations so the old Worker keeps working (add columns and tables;
+`cd worker && pnpm db:migrate:remote`. Write migrations so the old Worker keeps working (add columns and tables;
 don't drop or rename in the same change).
 
-To deploy by hand: `cd worker && npm run deploy`.
+To deploy by hand: `cd worker && pnpm run deploy`.
 
 **Lint and format** (CI fails on any finding):
 
 ```sh
-cd worker && npm run lint        # Biome: format + lint (npm run lint:fix to apply fixes)
+cd worker && pnpm lint        # Biome: format + lint (pnpm lint:fix to apply fixes)
 cd cli && cargo fmt && cargo clippy --all-targets -- -D warnings
 ```
 
