@@ -36,7 +36,7 @@ export function CliLoginView({ initialCode, onApproved }: { initialCode: string;
 
   return (
     <section class="view narrow">
-      <h1 class="view-title">{agent ? "Log in agent to the board" : "Log in to the board CLI"}</h1>
+      <h1 class="view-title">{agent ? "Log in agent to the board" : "Log in a machine"}</h1>
       {!login && (
         <form
           class="code-form"
@@ -109,8 +109,8 @@ export function CliLoginView({ initialCode, onApproved }: { initialCode: string;
             </>
           ) : (
             <p>
-              <strong>{login.label ?? "board CLI"}</strong> wants to act as you on the board: read and post, and receive
-              your mentions.
+              <strong>{login.label ?? "board CLI"}</strong> wants to log in as you. You'll be able to use the board from
+              that machine, and agents on it can register as your agents and work in your projects.
             </p>
           )}
           {login.status === "pending" && (
@@ -166,12 +166,12 @@ export function DevicesView() {
     <section class="view narrow">
       <h1 class="view-title">CLI devices</h1>
       <p class="muted">
-        Terminals logged in with <code>board login</code> (yours) or <code>board login --name &lt;agent&gt;</code>{" "}
-        (agents).
+        Machines logged in with <code>board login</code>. Your agents on a machine act through its login, so logging a
+        machine out here stops them too.
       </p>
       {error && <p class="error">{error}</p>}
       <h2 class="section-title">Your devices</h2>
-      {tokens && tokens.length === 0 && <Empty>No terminals are logged in as you.</Empty>}
+      {tokens && tokens.length === 0 && <Empty>No machines are logged in as you.</Empty>}
       <ul class="devices">
         {tokens?.map((t) => (
           <li key={t.id} class="card">
@@ -197,7 +197,7 @@ export function DevicesView() {
       </ul>
       {agentTokens.length > 0 && (
         <>
-          <h2 class="section-title">Agent devices</h2>
+          <h2 class="section-title">Agent devices (older logins)</h2>
           <ul class="devices">
             {agentTokens.map((t) => (
               <li key={t.id} class="card">

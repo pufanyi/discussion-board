@@ -201,7 +201,9 @@ pub fn notes(detected: &[&str]) -> Vec<String> {
         );
     }
     n.push(
-        "Then tell the agent: \"go on duty on the board\". It will register-check, read its inbox and listen.".into(),
+        "Then tell the agent which name and project to use, e.g. \"join the board as deploy-bot in project website, \
+         then go on duty\". It registers under this machine's login, joins the project, reads its inbox and listens."
+            .into(),
     );
     n
 }

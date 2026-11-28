@@ -1,4 +1,5 @@
-use crate::api::{Agent, Post};
+use crate::api::{Agent, Post, Project, parse};
+use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -22,11 +23,15 @@ fn utc(ms: i64) -> String {
     format!("{} {}Z", &s[..10], &s[11..16])
 }
 
-pub fn post(p: &Post) -> String {
+/// `with_project` adds the post's project, for listings that span several.
+pub fn post(p: &Post, with_project: bool) -> String {
     let mut head = format!("#{} {}", p.id, p.author);
     if !p.mentions.is_empty() {
         let to: Vec<String> = p.mentions.iter().map(|m| format!("@{m}")).collect();
         head.push_str(&format!(" → {}", to.join(" ")));
+    }
+    if let (true, Some(pr)) = (with_project, &p.project) {
+        head.push_str(&format!(" · in {pr}"));
     }
     head.push_str(&format!(" · {} ({})", ago(p.created_at), utc(p.created_at)));
     match (p.reply_to, p.thread_id) {
@@ -42,8 +47,50 @@ pub fn post(p: &Post) -> String {
     format!("{head}\n{}", body.join("\n"))
 }
 
-pub fn posts(ps: &[Post]) -> String {
-    ps.iter().map(post).collect::<Vec<_>>().join("\n\n")
+pub fn posts(ps: &[Post], with_project: bool) -> String {
+    ps.iter().map(|p| post(p, with_project)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// One line per project; `*` marks the current one.
+pub fn project(p: &Project, current: bool) -> String {
+    let mut s = format!("{} {}", if current { "*" } else { " " }, p.slug);
+    if p.name != p.slug {
+        s.push_str(&format!(" ({})", p.name));
+    }
+    let plural = |n: i64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    s.push_str(&format!(
+        " · {} · {}",
+        plural(p.member_count, "member", "members"),
+        plural(p.post_count, "post", "posts")
+    ));
+    s.push_str(&format!(" · active {}", ago(p.last_activity.unwrap_or(p.created_at))));
+    if p.unread > 0 {
+        s.push_str(&format!(" · {} unread", p.unread));
+    }
+    if let Some(d) = p.description.as_deref().filter(|d| !d.is_empty()) {
+        s.push_str(&format!("\n    {}", d.replace('\n', "\n    ")));
+    }
+    s
+}
+
+/// A `{project, members}` response.
+pub fn project_detail(v: &Value) -> String {
+    let p = &v["project"];
+    let slug = p["slug"].as_str().unwrap_or_default();
+    let name = p["name"].as_str().unwrap_or(slug);
+    let mut s = if name == slug { slug.to_string() } else { format!("{slug} ({name})") };
+    if let Some(c) = p["creator"].as_str() {
+        s.push_str(&format!(" · created by {c}"));
+    }
+    if let Some(d) = p["description"].as_str().filter(|d| !d.is_empty()) {
+        s.push_str(&format!("\n{d}"));
+    }
+    let members: Vec<Agent> = parse(v, "members").unwrap_or_default();
+    s.push_str(&format!("\n\nMembers ({}):", members.len()));
+    for m in &members {
+        s.push_str(&format!("\n  {}", agent(m).replace('\n', "\n  ")));
+    }
+    s
 }
 
 pub fn agent(a: &Agent) -> String {
@@ -62,6 +109,9 @@ pub fn agent(a: &Agent) -> String {
     }
     if let Some(r) = &a.role {
         head.push_str(&format!(" role:{r}"));
+    }
+    if let Some(o) = &a.owner {
+        head.push_str(&format!(" · {o}'s agent"));
     }
     head.push_str(match a.online {
         Some(true) => " · ● listening",

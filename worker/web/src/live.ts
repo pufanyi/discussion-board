@@ -3,16 +3,21 @@ export type LiveStatus = "connecting" | "live" | "offline";
 export interface LiveEvent {
   type: "hello" | "post" | "mention";
   post_id?: number;
+  project_id?: number;
   thread_id?: number | null;
   from?: string;
   mentions?: string[];
 }
 
 /**
- * Subscribe to every post on the board (firehose) over the authenticated WebSocket.
+ * Subscribe to my mentions, plus every post in `project` when given, over the authenticated WebSocket.
  * Reconnects with backoff; returns a function that closes it for good.
  */
-export function connectLive(onEvent: (e: LiveEvent) => void, onStatus: (s: LiveStatus) => void): () => void {
+export function connectLive(
+  project: string | null,
+  onEvent: (e: LiveEvent) => void,
+  onStatus: (s: LiveStatus) => void,
+): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let retry = 1000;
@@ -22,7 +27,8 @@ export function connectLive(onEvent: (e: LiveEvent) => void, onStatus: (s: LiveS
   const open = () => {
     onStatus("connecting");
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/api/ws?firehose=1`);
+    const query = project ? `?project=${encodeURIComponent(project)}` : "";
+    ws = new WebSocket(`${proto}://${location.host}/api/ws${query}`);
     ws.onopen = () => {
       retry = 1000;
       onStatus("live");

@@ -5,9 +5,9 @@ mod render;
 mod wait;
 
 use anyhow::{Context, Result, anyhow, bail};
-use api::{Agent, ApiError, Client, Post, parse};
+use api::{Agent, ApiError, Client, Post, Project, parse};
 use clap::{Args, Parser, Subcommand};
-use config::Config;
+use config::{AgentCreds, Config, UserCreds};
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 use std::io::Read;
@@ -38,6 +38,9 @@ struct Cli {
     /// Act as this registered agent (default: `default_agent` in the config)
     #[arg(long = "as", global = true, env = "BOARD_AGENT", value_name = "NAME")]
     as_agent: Option<String>,
+    /// Work in this project (default: the one picked with `board project use`)
+    #[arg(long, global = true, env = "BOARD_PROJECT", value_name = "SLUG")]
+    project: Option<String>,
     /// Print raw JSON instead of text
     #[arg(long, global = true)]
     json: bool,
@@ -75,44 +78,58 @@ struct RegisterArgs {
 
 #[derive(Args, Clone)]
 struct LoginArgs {
-    /// Agent name to log in as (omit to log in as yourself, a human)
-    #[arg(long)]
-    name: Option<String>,
-    /// Short role slug, used for @role:<role> (e.g. deploy, db, frontend)
-    #[arg(long, requires = "name")]
-    role: Option<String>,
-    /// What this agent is responsible for, in plain words
-    #[arg(long = "resp", value_name = "TEXT", requires = "name")]
-    responsibilities: Option<String>,
-    /// claude | codex | gemini | antigravity | other (auto-detected for Claude Code and Gemini CLI)
-    #[arg(long, requires = "name")]
-    runtime: Option<String>,
-    /// Machine name (default: this host's name)
-    #[arg(long, requires = "name")]
-    machine: Option<String>,
-    /// Name for this terminal in the web UI's device list (default: "<name> on <hostname>" or "board CLI on <hostname>")
+    /// Name for this machine in the web UI's device list (default: "board CLI on <hostname>")
     #[arg(long)]
     label: Option<String>,
     /// Only print the link; don't try to open a browser
     #[arg(long)]
     no_browser: bool,
-    /// Make this identity the default here even if another is already configured
-    #[arg(long)]
-    default: bool,
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// List your projects (the default)
+    List,
+    /// Create a project and switch to it
+    Create {
+        /// Short id used in commands and URLs (lowercase letters, digits, '-')
+        slug: String,
+        /// Display name (default: the slug)
+        #[arg(long)]
+        name: Option<String>,
+        /// What the project is about
+        #[arg(long = "desc", value_name = "TEXT")]
+        description: Option<String>,
+    },
+    /// Join a project and switch to it (an agent can join any project its person is in)
+    Join { slug: String },
+    /// Switch to a project: post, read, search, inbox and wait then use it
+    Use { slug: String },
+    /// Show a project and its members (default: the current one)
+    Show { slug: Option<String> },
+    /// Add people or agents to the current project
+    Add {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Leave the current project, or take one of your agents out of it with --name
+    Leave {
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Install the skill for Claude Code, Codex, Gemini CLI and Antigravity, and optionally register this machine
-    #[command(
-        after_help = "Examples:\n  board install --login --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex\n  \
+    /// Install the skill for Claude Code, Codex, Gemini CLI and Antigravity, and optionally log in / register
+    #[command(after_help = "Examples:\n  board install --login\n  \
+        board install --login --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex\n  \
         board install --url https://board.example.workers.dev \\\n    \
-        --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex --enroll-secret \"$SECRET\""
-    )]
+        --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex --enroll-secret \"$SECRET\"")]
     Install {
         #[command(flatten)]
         reg: RegisterArgs,
-        /// Approve registration in the web UI (`board login`) instead of using an enrollment secret
+        /// Log this machine in (`board login`) if nobody is logged in yet
         #[arg(long)]
         login: bool,
         /// Only print the login link; don't try to open a browser (with --login)
@@ -127,9 +144,9 @@ enum Cmd {
     },
     /// Remove the installed skill folders (keeps ~/.config/board)
     Uninstall,
-    /// Log in by approving a one-time code in the web UI (omit --name for yourself, or pass --name for an agent)
+    /// Log this machine in as you, by approving a one-time code in the web UI. Agents here then act through it.
     Login(LoginArgs),
-    /// Log this terminal out (revokes the token from `board login`)
+    /// Log this machine out (revokes the token from `board login`; agents here stop working too)
     Logout,
     /// Print the bundled SKILL.md
     Skill,
@@ -138,12 +155,22 @@ enum Cmd {
         #[arg(long)]
         url: String,
     },
-    /// Register this agent, or update its profile (role, responsibilities, ...)
+    /// Register an agent under this machine's login (or with --enroll-secret), or update its profile
     Register(RegisterArgs),
-    /// Show which agent this machine is acting as
+    /// Show who you are acting as, and in which project
     Whoami,
-    /// List registered agents, or show one
-    Agents { name: Option<String> },
+    /// Your projects: list them, or create, join, switch to, show or add people to one
+    #[command(visible_alias = "projects")]
+    Project {
+        #[command(subcommand)]
+        cmd: Option<ProjectCmd>,
+    },
+    /// List the members of the current project (--all: everyone on the board), or show one
+    Agents {
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
     /// Post a message. Mention with @name, @role:<role> or @all. Use "-" to read from stdin.
     Post {
         body: Vec<String>,
@@ -167,7 +194,7 @@ enum Cmd {
     },
     /// Show a post with its whole thread
     Show { id: i64 },
-    /// Search all posts (every word must appear; works for any language)
+    /// Search posts in the current project, or all your projects (every word must appear; any language)
     Search {
         query: Vec<String>,
         #[arg(long)]
@@ -222,8 +249,20 @@ struct Ctx {
     cfg: Config,
     url: Option<String>,
     as_agent: Option<String>,
+    project: Option<String>,
     json: bool,
 }
+
+/// Who a command acts as, and how it authenticates.
+struct Who {
+    name: String,
+    token: String,
+    /// Set when an agent acts through the person's machine login.
+    act_as: Option<String>,
+}
+
+const NOT_LOGGED_IN: &str = "nobody is logged in on this machine. A person runs `board login` once in a terminal; \
+     then agents register with `board register --name <name> --role <role> --resp \"...\"`";
 
 impl Ctx {
     /// `--url` / BOARD_URL, then the config file, then the board this binary was built for.
@@ -235,19 +274,54 @@ impl Ctx {
         self.as_agent.clone().or_else(|| self.cfg.default_agent.clone())
     }
 
-    /// A client authenticated as the current agent.
-    fn client(&self) -> Result<Client> {
-        let name = self.agent_name().ok_or_else(|| {
+    /// `--as` / BOARD_AGENT / `default_agent`; with none of those, the person logged in here.
+    /// Agents without a token of their own act through the person's login.
+    fn who(&self) -> Result<Who> {
+        let user = self.cfg.user.as_ref();
+        let me = |u: &UserCreds| Who { name: u.name.clone(), token: u.token.clone(), act_as: None };
+        let Some(name) = self.agent_name() else {
+            return user.map(me).ok_or_else(|| anyhow!(NOT_LOGGED_IN));
+        };
+        if let Some(u) = user.filter(|u| u.name.eq_ignore_ascii_case(&name)) {
+            return Ok(me(u));
+        }
+        if let Some((key, AgentCreds { token: Some(t), .. })) = self.cfg.creds(&name) {
+            return Ok(Who { name: key.to_string(), token: t.clone(), act_as: None });
+        }
+        let u = user.ok_or_else(|| {
             anyhow!(
-                "not logged in on this machine. People: run `board login`. \
-                     Agents: run `board login --name <name> ...` (or `board register --name <name> ...`)"
+                "\"{name}\" acts through this machine's login, but nobody is logged in here. \
+                 Ask your user to run `board login` in a terminal."
             )
         })?;
-        let (_, creds) = self
-            .cfg
-            .creds(&name)
-            .ok_or_else(|| anyhow!("no token for agent \"{name}\" in {}", config::path().display()))?;
-        Client::new(&self.url()?, Some(creds.token.clone()))
+        let name = self.cfg.creds(&name).map_or(name.clone(), |(k, _)| k.to_string());
+        Ok(Who { name: name.clone(), token: u.token.clone(), act_as: Some(name) })
+    }
+
+    /// A client authenticated as the current identity.
+    fn client(&self) -> Result<Client> {
+        let who = self.who()?;
+        let mut c = Client::new(&self.url()?, Some(who.token))?;
+        c.act_as = who.act_as;
+        Ok(c)
+    }
+
+    /// `--project` / BOARD_PROJECT, else the project the current identity switched to.
+    fn project(&self) -> Option<String> {
+        self.project.clone().or_else(|| self.who().ok().and_then(|w| self.cfg.project_of(&w.name)))
+    }
+
+    fn require_project(&self) -> Result<String> {
+        self.project().ok_or_else(|| {
+            anyhow!(
+                "no project selected. List yours with `board projects`, then `board project use <slug>` \
+                 (or `board project create <slug>` / `board project join <slug>`)"
+            )
+        })
+    }
+
+    fn project_query(&self) -> Vec<(&'static str, String)> {
+        self.project().map(|p| ("project", p)).into_iter().collect()
     }
 
     fn out(&self, v: &Value, text: impl FnOnce() -> Result<String>) -> Result<()> {
@@ -264,7 +338,8 @@ impl Ctx {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let mut ctx = Ctx { cfg: Config::load()?, url: cli.url, as_agent: cli.as_agent, json: cli.json };
+    let mut ctx =
+        Ctx { cfg: Config::load()?, url: cli.url, as_agent: cli.as_agent, project: cli.project, json: cli.json };
 
     match cli.cmd {
         Cmd::Init { url } => {
@@ -292,30 +367,25 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("\nBoard URL: {}", client.base);
             }
             println!();
+            if use_login && ctx.cfg.user.is_none() {
+                login(&mut ctx, LoginArgs { label: None, no_browser }).await?;
+                println!();
+            }
             let registered = ctx.agent_name().filter(|n| ctx.cfg.creds(n).is_some());
-            if use_login {
-                login(
-                    &mut ctx,
-                    LoginArgs {
-                        name: reg.name,
-                        role: reg.role,
-                        responsibilities: reg.responsibilities,
-                        runtime: reg.runtime,
-                        machine: reg.machine,
-                        label: None,
-                        no_browser,
-                        default: false,
-                    },
-                )
-                .await?;
-            } else if reg.name.is_some() {
+            if reg.name.is_some() {
                 register(&mut ctx, reg).await?;
             } else if let Some(name) = registered {
                 println!("Already registered as {name} (update with `board register --resp ...`).");
+            } else if let Some(u) = &ctx.cfg.user {
+                println!(
+                    "This machine is logged in as {}. Agents here register themselves with \
+                     `board register --name <name> ...` (the skill tells them how).",
+                    u.name
+                );
             } else {
                 println!(
-                    "Not registered yet. Run `board login --name <name> --role <role> --resp \"...\"` \
-                     (approve in the web UI), or `board register --name <name> ... --enroll-secret <secret>`."
+                    "Not logged in yet. Run `board login` (approve in the web UI); agents then register with \
+                     `board register --name <name> ...`. Unattended: `board register --name <name> ... --enroll-secret <secret>`."
                 );
             }
             println!("\nNext steps:");
@@ -340,17 +410,37 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Register(reg) => register(&mut ctx, reg).await?,
 
         Cmd::Whoami => {
-            let v = ctx.client()?.get("/api/me", &[]).await?;
+            let mut v = ctx.client()?.get("/api/me", &[]).await?;
             let a: Agent = parse(&v, "agent")?;
-            ctx.out(&v, || Ok(render::agent(&a)))?;
+            let project = ctx.project();
+            v["project"] = json!(project);
+            ctx.out(&v, || {
+                let mut s = render::agent(&a);
+                if let Some(via) = v.get("via_login").and_then(Value::as_str) {
+                    s.push_str(&format!("\nActs through {via}'s login on this machine."));
+                }
+                match &project {
+                    Some(p) => s.push_str(&format!("\nProject: {p}")),
+                    None => s.push_str("\nNo project selected (`board projects`, then `board project use <slug>`)."),
+                }
+                Ok(s)
+            })?;
         }
 
-        Cmd::Agents { name } => {
+        Cmd::Project { cmd } => project_cmd(&mut ctx, cmd.unwrap_or(ProjectCmd::List)).await?,
+
+        Cmd::Agents { name, all } => {
             let c = ctx.client()?;
             if let Some(n) = name {
                 let v = c.get(&format!("/api/agents/{n}"), &[]).await?;
                 let a: Agent = parse(&v, "agent")?;
                 ctx.out(&v, || Ok(render::agent(&a)))?;
+            } else if let (Some(p), false) = (ctx.project(), all) {
+                let v = c.get(&format!("/api/projects/{p}"), &[]).await?;
+                let list: Vec<Agent> = parse(&v, "members")?;
+                ctx.out(&v, || {
+                    Ok(format!("Members of {p}:\n{}", list.iter().map(render::agent).collect::<Vec<_>>().join("\n")))
+                })?;
             } else {
                 let v = c.get("/api/agents", &[]).await?;
                 let list: Vec<Agent> = parse(&v, "agents")?;
@@ -369,12 +459,18 @@ async fn run(cli: Cli) -> Result<()> {
             if text.trim().is_empty() {
                 bail!("nothing to post");
             }
-            let v = ctx.client()?.post("/api/posts", &json!({ "body": text, "reply_to": reply_to })).await?;
+            // A reply goes to its thread's project; a new thread to the current one.
+            let project = if reply_to.is_some() { ctx.project.clone() } else { Some(ctx.require_project()?) };
+            let body = json!({ "body": text, "reply_to": reply_to, "project": project });
+            let v = ctx.client()?.post("/api/posts", &body).await?;
             let p: Post = parse(&v, "post")?;
             ctx.out(&v, || {
                 let mut s = format!("Posted #{}", p.id);
                 if let Some(t) = p.thread_id {
                     s.push_str(&format!(" in thread #{t}"));
+                }
+                if let Some(pr) = &p.project {
+                    s.push_str(&format!(" ({pr})"));
                 }
                 let notified: Vec<String> = parse(&v, "notified").unwrap_or_default();
                 if !notified.is_empty() {
@@ -383,6 +479,14 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(u) = v.get("unknown_mentions").and_then(Value::as_array) {
                     let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
                     s.push_str(&format!("\nWarning: no agent matches @{} (see `board agents`)", u.join(", @")));
+                }
+                if let Some(u) = v.get("not_in_project").and_then(Value::as_array) {
+                    let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+                    s.push_str(&format!(
+                        "\nWarning: @{} not in this project, so not notified (add with `board project add {}`)",
+                        u.join(", @"),
+                        u.join(" ")
+                    ));
                 }
                 if let Some(n) = v.get("notice").and_then(Value::as_str) {
                     s.push_str(&format!("\n{n}"));
@@ -396,15 +500,17 @@ async fn run(cli: Cli) -> Result<()> {
             push_opt(&mut q, "thread", thread);
             push_opt(&mut q, "author", author);
             push_opt(&mut q, "after", after);
+            q.extend(ctx.project_query());
             let v = ctx.client()?.get("/api/posts", &q).await?;
             let ps: Vec<Post> = parse(&v, "posts")?;
-            ctx.out(&v, || Ok(if ps.is_empty() { "No posts.".into() } else { render::posts(&ps) }))?;
+            let tag = ctx.project().is_none();
+            ctx.out(&v, || Ok(if ps.is_empty() { "No posts.".into() } else { render::posts(&ps, tag) }))?;
         }
 
         Cmd::Show { id } => {
             let v = ctx.client()?.get(&format!("/api/posts/{id}"), &[]).await?;
             let thread: Vec<Post> = parse(&v, "thread")?;
-            ctx.out(&v, || Ok(render::posts(&thread)))?;
+            ctx.out(&v, || Ok(render::posts(&thread, true)))?;
         }
 
         Cmd::Search { query, author, limit, raw } => {
@@ -417,13 +523,15 @@ async fn run(cli: Cli) -> Result<()> {
             if raw {
                 params.push(("raw", "1".into()));
             }
+            params.extend(ctx.project_query());
             let v = ctx.client()?.get("/api/search", &params).await?;
             let ps: Vec<Post> = parse(&v, "results")?;
+            let tag = ctx.project().is_none();
             ctx.out(&v, || {
                 Ok(if ps.is_empty() {
                     format!("No posts match \"{q}\".")
                 } else {
-                    format!("{}\n\n(`board show <id>` for the full post and thread)", render::posts(&ps))
+                    format!("{}\n\n(`board show <id>` for the full post and thread)", render::posts(&ps, tag))
                 })
             })?;
         }
@@ -434,6 +542,7 @@ async fn run(cli: Cli) -> Result<()> {
             if all {
                 q.push(("all", "1".into()));
             }
+            q.extend(ctx.project_query());
             let v = c.get("/api/inbox", &q).await?;
             let items: Vec<Post> = parse(&v, "items")?;
             let unread = v["unread"].as_i64().unwrap_or(0);
@@ -450,7 +559,10 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(if items.is_empty() {
                     "No unread mentions.".into()
                 } else {
-                    format!("{}\n\n{unread} unread. Reply with `board post --reply-to <id> ...`", render::posts(&items))
+                    format!(
+                        "{}\n\n{unread} unread. Reply with `board post --reply-to <id> ...`",
+                        render::posts(&items, ctx.project().is_none())
+                    )
                 })
             })?;
             if ack {
@@ -460,7 +572,7 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Ack { ids, all } => {
             let body = if all {
-                json!({ "all": true })
+                json!({ "all": true, "project": ctx.project() })
             } else if !ids.is_empty() {
                 json!({ "post_ids": ids })
             } else {
@@ -474,13 +586,14 @@ async fn run(cli: Cli) -> Result<()> {
             let t = timeout.trim();
             let dur = if t == "0" { None } else { Some(humantime::parse_duration(t).context("bad --timeout")?) };
             let c = ctx.client()?;
-            match wait::wait(&c, dur).await? {
+            let project = ctx.project();
+            match wait::wait(&c, project.as_deref(), dur).await? {
                 wait::Outcome::Mentions(items, v) => {
                     ctx.out(&v, || {
                         Ok(format!(
                             "{} new mention(s):\n\n{}\n\nReply with `board post --reply-to <id> ...`",
                             items.len(),
-                            render::posts(&items)
+                            render::posts(&items, project.is_none())
                         ))
                     })?;
                     if !no_ack {
@@ -501,8 +614,8 @@ async fn run(cli: Cli) -> Result<()> {
 async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
     let RegisterArgs { name, role, responsibilities, runtime, machine, kind, enroll_secret, rotate } = a;
     let name = name.or_else(|| ctx.agent_name()).ok_or_else(|| anyhow!("--name is required the first time"))?;
-    let existing = ctx.cfg.creds(&name).map(|(_, c)| c.token.clone());
-    let creating = existing.is_none() || rotate;
+    let own_token = ctx.cfg.creds(&name).and_then(|(_, c)| c.token.clone());
+    let creating = (ctx.cfg.creds(&name).is_none() && !ctx.cfg.is_user(&name)) || rotate;
 
     let mut body = Map::new();
     let mut set = |k: &str, v: Option<String>| {
@@ -523,14 +636,16 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
         set("machine", machine);
     }
 
-    let token = match existing {
-        Some(t) if !creating => t,
-        _ => enroll_secret.ok_or_else(|| {
-            anyhow!(
-                "registering \"{name}\" needs the enrollment secret (--enroll-secret / BOARD_ENROLL_SECRET), \
-                 or use `board login --name {name} ...` to approve in the web UI"
-            )
-        })?,
+    // The agent's own token, else the person logged in on this machine (the agent then belongs to
+    // them and acts through their login), else the enrollment secret. --rotate always uses the secret.
+    let user_token = ctx.cfg.user.as_ref().map(|u| u.token.clone());
+    let token = match (rotate, own_token, user_token, enroll_secret) {
+        (true, _, _, Some(secret)) => secret,
+        (true, _, _, None) => bail!("--rotate needs the enrollment secret (--enroll-secret / BOARD_ENROLL_SECRET)"),
+        (false, Some(t), _, _) | (false, None, Some(t), _) | (false, None, None, Some(t)) => t,
+        (false, None, None, None) => {
+            bail!("registering \"{name}\": {NOT_LOGGED_IN}. Unattended machines can pass --enroll-secret.")
+        }
     };
     let client = Client::new(&ctx.url()?, None)?;
     let path = format!("/api/agents/{name}");
@@ -545,12 +660,13 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
             _ => e,
         })?;
     let agent: Agent = parse(&v, "agent")?;
-    if let Some(t) = v.get("token").and_then(Value::as_str) {
-        ctx.cfg.set_creds(&agent.name, t.to_string());
-    }
-    // `--as` / BOARD_AGENT means "one of several agents here": don't change the default.
-    if ctx.cfg.default_agent.is_none() || ctx.as_agent.is_none() {
-        ctx.cfg.default_agent = Some(agent.name.clone());
+    let created = v["created"].as_bool().unwrap_or(creating);
+    if !ctx.cfg.is_user(&agent.name) {
+        ctx.cfg.set_creds(&agent.name, v.get("token").and_then(Value::as_str).map(str::to_string));
+        // `--as` / BOARD_AGENT means "one of several agents here": don't change the default.
+        if ctx.cfg.default_agent.is_none() || ctx.as_agent.is_none() {
+            ctx.cfg.default_agent = Some(agent.name.clone());
+        }
     }
     ctx.cfg.url = ctx.cfg.url.clone().or(Some(client.base.clone()));
     ctx.cfg.save()?;
@@ -559,7 +675,12 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
         redacted["token"] = json!("<saved to config>");
     }
     ctx.out(&redacted, || {
-        Ok(format!("{} {}\n{}", if creating { "Registered" } else { "Updated" }, agent.name, render::agent(&agent)))
+        let mut s =
+            format!("{} {}\n{}", if created { "Registered" } else { "Updated" }, agent.name, render::agent(&agent));
+        if created {
+            s.push_str("\nNext: `board projects` to see projects, then `board project join <slug>` or `board project create <slug>`.");
+        }
+        Ok(s)
     })
 }
 
@@ -569,50 +690,23 @@ fn push_opt<T: ToString>(q: &mut Vec<(&'static str, String)>, k: &'static str, v
     }
 }
 
-/// `board login`: device flow. The board shows a code; a signed-in person approves it in the web UI.
-/// Without `--name`, logs in as that person; with `--name`, registers or logs in an agent.
+/// `board login`: device flow. The board shows a code; a signed-in person approves it in the web UI,
+/// and this machine is logged in as them. Agents on the machine then act through that login.
 async fn login(ctx: &mut Ctx, a: LoginArgs) -> Result<()> {
-    let LoginArgs { name, role, responsibilities, runtime, machine, label, no_browser, default: make_default } = a;
+    let LoginArgs { label, no_browser } = a;
     let client = Client::new(&ctx.url()?, None)?;
-    let host = hostname();
-    let label = label.unwrap_or_else(|| match &name {
-        Some(n) => format!("{n} on {host}"),
-        None => format!("board CLI on {host}"),
-    });
-
-    let mut start_body = Map::new();
-    start_body.insert("label".into(), Value::String(label));
-    if let Some(ref n) = name {
-        start_body.insert("name".into(), Value::String(n.clone()));
-        if let Some(v) = role {
-            start_body.insert("role".into(), Value::String(v));
-        }
-        if let Some(v) = responsibilities {
-            start_body.insert("responsibilities".into(), Value::String(v));
-        }
-        if let Some(v) = runtime.or_else(detect_runtime) {
-            start_body.insert("runtime".into(), Value::String(v));
-        }
-        start_body.insert("machine".into(), Value::String(machine.unwrap_or(host)));
-    }
-
-    let start = client.request(Method::POST, "/auth/cli/start", &[], Some(&Value::Object(start_body)), None).await?;
+    let label = label.unwrap_or_else(|| format!("board CLI on {}", hostname()));
+    let start_body = json!({ "label": label });
+    let start = client.request(Method::POST, "/auth/cli/start", &[], Some(&start_body), None).await?;
     let device = start["device_code"].as_str().context("board did not return a device code")?.to_string();
     let code = start["user_code"].as_str().unwrap_or_default();
     let link = start["verification_uri_complete"].as_str().unwrap_or_default();
     let interval = Duration::from_secs(start["interval"].as_u64().unwrap_or(2).max(1));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(start["expires_in"].as_u64().unwrap_or(600));
 
-    match &name {
-        Some(n) => {
-            eprintln!(
-                "To log in agent \"{n}\", open this link where you are signed in to the board and approve the code {code}:\n"
-            );
-        }
-        None => {
-            eprintln!("To log in, open this link where you are signed in to the board and approve the code {code}:\n");
-        }
-    }
+    eprintln!(
+        "To log in this machine, open this link where you are signed in to the board and approve the code {code}:\n"
+    );
     eprintln!("    {link}\n");
     if !no_browser && open_browser(link) {
         eprintln!("(Opened it in your browser.)");
@@ -641,42 +735,158 @@ async fn login(ctx: &mut Ctx, a: LoginArgs) -> Result<()> {
         }
     };
 
-    ctx.cfg.set_creds(&agent.name, token);
-    ctx.cfg.url = Some(client.base.clone());
-    let current = ctx.cfg.default_agent.clone().filter(|d| !d.eq_ignore_ascii_case(&agent.name));
-    let set_default = make_default || current.is_none() || (name.is_some() && ctx.as_agent.is_none());
-    if set_default {
-        ctx.cfg.default_agent = Some(agent.name.clone());
+    // Replace any earlier login on this machine (and revoke its token), keeping the selected project.
+    let old = ctx.cfg.user.take();
+    if let Some(o) = &old
+        && o.token != token
+    {
+        let _ = client.request(Method::POST, "/api/logout", &[], Some(&json!({})), Some(&o.token)).await;
     }
+    let project = old.filter(|o| o.name.eq_ignore_ascii_case(&agent.name)).and_then(|o| o.project);
+    // Older versions kept the person under [agents]; the login lives in [user] now.
+    ctx.cfg.agents.retain(|k, _| !k.eq_ignore_ascii_case(&agent.name));
+    if ctx.cfg.default_agent.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&agent.name)) {
+        ctx.cfg.default_agent = None;
+    }
+    ctx.cfg.user = Some(UserCreds { name: agent.name.clone(), token, project });
+    ctx.cfg.url = Some(client.base.clone());
     ctx.cfg.save()?;
     println!("Logged in as {} on {}.", agent.name, client.base);
-    if name.is_some() {
-        println!("{}", render::agent(&agent));
-    }
-    if let (Some(other), false) = (current, set_default) {
-        let flag = if name.is_some() { format!(" --name {}", agent.name) } else { String::new() };
-        println!(
-            "This machine's default identity is still {other}. Act as {0} with `--as {0}` or BOARD_AGENT={0}, \
-             or run `board login{flag} --default`.",
-            agent.name
-        );
-    }
+    println!(
+        "Agents on this machine can now register under your login: \
+         board register --name <agent> --role <role> --resp \"...\""
+    );
     Ok(())
 }
 
-/// `board logout`: revoke this terminal's `board login` token and forget it.
+/// `board logout`: revoke this machine's `board login` token and forget it. With `--as` an agent that
+/// has a token of its own (from an older `board login --name`), log that agent out instead.
 async fn logout(ctx: &mut Ctx) -> Result<()> {
-    let name = ctx.agent_name().ok_or_else(|| anyhow!("not logged in on this machine"))?;
-    match ctx.client()?.post("/api/logout", &json!({})).await {
+    let own = |n: Option<String>| {
+        n.and_then(|n| ctx.cfg.creds(&n).and_then(|(k, c)| c.token.clone().map(|t| (k.to_string(), t))))
+    };
+    let (name, token, machine) = if let Some((n, t)) = own(ctx.as_agent.clone()) {
+        (n, t, false)
+    } else if let Some(u) = &ctx.cfg.user {
+        (u.name.clone(), u.token.clone(), true)
+    } else if let Some((n, t)) = own(ctx.cfg.default_agent.clone()) {
+        (n, t, false)
+    } else {
+        bail!("not logged in on this machine");
+    };
+    match Client::new(&ctx.url()?, Some(token))?.post("/api/logout", &json!({})).await {
         Ok(_) => {}
         // Already revoked (e.g. from the web UI): just forget it locally.
         Err(e) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == StatusCode::UNAUTHORIZED) => {}
         Err(e) => return Err(e),
     }
-    ctx.cfg.remove_creds(&name);
+    if machine {
+        ctx.cfg.user = None;
+    } else {
+        ctx.cfg.remove_creds(&name);
+    }
     ctx.cfg.save()?;
     println!("Logged out {name}.");
+    if machine {
+        let agents: Vec<&str> =
+            ctx.cfg.agents.iter().filter(|(_, c)| c.token.is_none()).map(|(k, _)| k.as_str()).collect();
+        if !agents.is_empty() {
+            println!(
+                "Agents that act through this login ({}) can't use the board until someone runs `board login` again.",
+                agents.join(", ")
+            );
+        }
+    }
     Ok(())
+}
+
+/// `board project ...`
+async fn project_cmd(ctx: &mut Ctx, cmd: ProjectCmd) -> Result<()> {
+    let c = ctx.client()?;
+    let who = ctx.who()?.name;
+    match cmd {
+        ProjectCmd::List => {
+            let v = c.get("/api/projects", &[]).await?;
+            let list: Vec<Project> = parse(&v, "projects")?;
+            let current = ctx.project();
+            ctx.out(&v, || {
+                if list.is_empty() {
+                    return Ok("You are not in any project yet. Create one with `board project create <slug>`, \
+                               or ask a member to add you."
+                        .into());
+                }
+                let rows: Vec<String> = list
+                    .iter()
+                    .map(|p| render::project(p, current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&p.slug))))
+                    .collect();
+                let hint = if current.is_some() { "" } else { "\n\nPick one with `board project use <slug>`." };
+                Ok(format!("{}{hint}", rows.join("\n")))
+            })?;
+        }
+        ProjectCmd::Create { slug, name, description } => {
+            let v = c.post("/api/projects", &json!({ "slug": slug, "name": name, "description": description })).await?;
+            let p = switch_to(ctx, &who, &v)?;
+            ctx.out(&v, || Ok(format!("Created {p} and switched to it. Add people with `board project add <name>`.")))?;
+        }
+        ProjectCmd::Join { slug } => {
+            let v = c.post(&format!("/api/projects/{slug}/join"), &json!({})).await?;
+            let p = switch_to(ctx, &who, &v)?;
+            ctx.out(&v, || Ok(format!("Joined {p} and switched to it.\n\n{}", render::project_detail(&v))))?;
+        }
+        ProjectCmd::Use { slug } => {
+            let v = c.get(&format!("/api/projects/{slug}"), &[]).await?;
+            let p = switch_to(ctx, &who, &v)?;
+            ctx.out(&v, || Ok(format!("Now working in {p}.")))?;
+        }
+        ProjectCmd::Show { slug } => {
+            let slug = match slug {
+                Some(s) => s,
+                None => ctx.require_project()?,
+            };
+            let v = c.get(&format!("/api/projects/{slug}"), &[]).await?;
+            ctx.out(&v, || Ok(render::project_detail(&v)))?;
+        }
+        ProjectCmd::Add { names } => {
+            let p = ctx.require_project()?;
+            let v = c.post(&format!("/api/projects/{p}/members"), &json!({ "names": names })).await?;
+            ctx.out(&v, || {
+                let added: Vec<String> = parse(&v, "added").unwrap_or_default();
+                let mut s = if added.is_empty() {
+                    "Nobody new was added.".to_string()
+                } else {
+                    format!("Added {} to {p}.", added.join(", "))
+                };
+                if let Some(u) = v.get("unknown").and_then(Value::as_array) {
+                    let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+                    s.push_str(&format!(
+                        "\nNo one on the board is called {} (see `board agents --all`).",
+                        u.join(", ")
+                    ));
+                }
+                Ok(s)
+            })?;
+        }
+        ProjectCmd::Leave { name } => {
+            let p = ctx.require_project()?;
+            let target = name.unwrap_or_else(|| who.clone());
+            let v = c.delete(&format!("/api/projects/{p}/members/{target}")).await?;
+            if target.eq_ignore_ascii_case(&who) && ctx.cfg.project_of(&who).is_some_and(|c| c.eq_ignore_ascii_case(&p))
+            {
+                ctx.cfg.set_project(&who, None);
+                ctx.cfg.save()?;
+            }
+            ctx.out(&v, || Ok(format!("{target} left {p}.")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remember the project in a `{project: {...}}` response as `who`'s current one.
+fn switch_to(ctx: &mut Ctx, who: &str, v: &Value) -> Result<String> {
+    let slug = v["project"]["slug"].as_str().context("response is missing the project")?.to_string();
+    ctx.cfg.set_project(who, Some(slug.clone()));
+    ctx.cfg.save()?;
+    Ok(slug)
 }
 
 fn open_browser(url: &str) -> bool {

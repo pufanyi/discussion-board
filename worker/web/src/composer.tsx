@@ -30,7 +30,7 @@ function options(agents: Agent[], query: string): Option[] {
       label: `@role:${r}`,
       hint: `everyone with this role (${n})`,
     })),
-    { value: "all", label: "@all", hint: "everyone on the board" },
+    { value: "all", label: "@all", hint: "everyone in this project" },
   ];
   // "@d" matches names and roles that start with "d" ("@role:d…" too); names may also match in the middle.
   const key = (o: Option) => o.value.toLowerCase();
@@ -42,12 +42,15 @@ function options(agents: Agent[], query: string): Option[] {
 }
 
 export function Composer({
+  project,
   agents,
   replyTo,
   onClearReply,
   onPosted,
   placeholder,
 }: {
+  project: string;
+  /** Members of the project: the people and agents a mention can reach. */
   agents: Agent[];
   replyTo?: Post | null;
   onClearReply?: () => void;
@@ -92,7 +95,7 @@ export function Composer({
     setBusy(true);
     setNotice(null);
     try {
-      const r = await api.createPost(body, replyTo?.id);
+      const r = await api.createPost(project, body, replyTo?.id);
       setText("");
       if (ref.current) {
         ref.current.value = "";
@@ -101,6 +104,11 @@ export function Composer({
       if (r.paused) setNotice({ kind: "warn", text: r.notice ?? "Thread paused." });
       else if (r.unknown_mentions?.length)
         setNotice({ kind: "warn", text: `Posted, but nobody matches @${r.unknown_mentions.join(", @")}.` });
+      else if (r.not_in_project?.length)
+        setNotice({
+          kind: "warn",
+          text: `Posted, but @${r.not_in_project.join(", @")} isn't in this project, so wasn't notified. Add them first.`,
+        });
       else if (r.notified.length)
         setNotice({ kind: "ok", text: `Posted #${r.post.id} · notified ${r.notified.join(", ")}` });
       onPosted(r);

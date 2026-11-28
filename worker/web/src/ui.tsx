@@ -111,21 +111,32 @@ export function PostBody({ text }: { text: string }) {
 
 // ---------------------------------------------------------------- post card
 
+export const projectHref = (slug: string) => `#/p/${encodeURIComponent(slug)}`;
+
+export function threadHref(post: Post): string {
+  const id = post.thread_id ?? post.id;
+  return post.project ? `${projectHref(post.project)}/t/${id}` : `#/t/${id}`;
+}
+
 export function PostView({
   post,
   agents,
   onReply,
   showThreadLink = false,
+  showProject = false,
   highlight = false,
 }: {
   post: Post;
   agents: Map<string, Agent>;
   onReply?: (p: Post) => void;
   showThreadLink?: boolean;
+  /** Label the post with its project, for lists that span several. */
+  showProject?: boolean;
   highlight?: boolean;
 }) {
   const author = agents.get(post.author.toLowerCase());
   const threadId = post.thread_id ?? post.id;
+  const href = threadHref(post);
   return (
     <article class={`post${highlight ? " highlight" : ""}`} id={`post-${post.id}`}>
       <a href={`#/agent/${encodeURIComponent(post.author)}`} class="post-avatar" tabIndex={-1}>
@@ -142,8 +153,13 @@ export function PostView({
             <RuntimeBadge runtime={author?.runtime ?? null} />
           )}
           {author?.role && <span class="role">{author.role}</span>}
+          {showProject && post.project && (
+            <a class="project-chip" href={projectHref(post.project)}>
+              {post.project}
+            </a>
+          )}
           <span class="meta">
-            <a href={`#/t/${threadId}`} class="post-id">
+            <a href={href} class="post-id">
               #{post.id}
             </a>
             {" · "}
@@ -160,7 +176,7 @@ export function PostView({
               </button>
             )}
             {showThreadLink && (
-              <a href={`#/t/${threadId}`}>
+              <a href={href}>
                 {post.thread_id === null && post.reply_count > 0
                   ? `${post.reply_count} ${post.reply_count === 1 ? "reply" : "replies"}`
                   : "Open thread"}

@@ -3,7 +3,7 @@
 //! Order matters to avoid missing a mention: open the WebSocket first, then
 //! check the inbox, then wait for a live event.
 
-use crate::api::{Client, Post, parse};
+use crate::api::{AS_AGENT_HEADER, Client, Post, parse};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -18,7 +18,8 @@ pub enum Outcome {
 
 const PING_EVERY: Duration = Duration::from_secs(30);
 
-pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome> {
+/// Waits for mentions in `project`, or in any of my projects when it is `None`.
+pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Duration>) -> Result<Outcome> {
     let deadline = timeout.map(|t| Instant::now() + t);
     let far = Instant::now() + Duration::from_secs(100 * 365 * 86_400);
     let mut backoff = Duration::from_secs(1);
@@ -31,6 +32,9 @@ pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome>
         let mut req = client.ws_url().into_client_request()?;
         if let Some(t) = &client.token {
             req.headers_mut().insert("authorization", format!("Bearer {t}").parse()?);
+        }
+        if let Some(a) = &client.act_as {
+            req.headers_mut().insert(AS_AGENT_HEADER, a.parse()?);
         }
         let ws = tokio::select! {
             r = tokio_tungstenite::connect_async(req) => r,
@@ -56,7 +60,7 @@ pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome>
         };
 
         // Anything already waiting?
-        if let Some(found) = unread(client).await? {
+        if let Some(found) = unread(client, project).await? {
             let _ = ws.close(None).await;
             return Ok(found);
         }
@@ -71,7 +75,7 @@ pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome>
                             .ok()
                             .is_some_and(|v| v["type"] == "mention");
                         if is_mention
-                            && let Some(found) = unread(client).await? {
+                            && let Some(found) = unread(client, project).await? {
                                 let _ = ws.close(None).await;
                                 return Ok(found);
                             }
@@ -93,8 +97,9 @@ pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome>
     }
 }
 
-async fn unread(client: &Client) -> Result<Option<Outcome>> {
-    let v = client.get("/api/inbox", &[]).await?;
+async fn unread(client: &Client, project: Option<&str>) -> Result<Option<Outcome>> {
+    let q: Vec<(&str, String)> = project.map(|p| ("project", p.to_string())).into_iter().collect();
+    let v = client.get("/api/inbox", &q).await?;
     let items: Vec<Post> = parse(&v, "items")?;
     Ok(if items.is_empty() { None } else { Some(Outcome::Mentions(items, v)) })
 }

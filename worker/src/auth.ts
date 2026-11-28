@@ -74,30 +74,50 @@ async function agentBySession(env: Env, req: Request): Promise<AgentRow | null> 
 
 export type AuthKind = "token" | "session";
 
+/** Header a person's token sends to act as one of their own agents. */
+export const AS_AGENT_HEADER = "x-board-agent";
+
 /**
  * The agent (or human) making this request. `websocket` also accepts `?token=` and
  * applies the origin check to session-cookie upgrades.
+ *
+ * A person's token (from `board login` on a machine) can act as any agent that person owns by
+ * sending `X-Board-Agent: <name>`. `principal` is whoever the token belongs to.
  */
 export async function authenticate(
   env: Env,
   req: Request,
   ctx: ExecutionContext,
   websocket = false,
-): Promise<{ agent: AgentRow; via: AuthKind }> {
+): Promise<{ agent: AgentRow; via: AuthKind; principal: AgentRow }> {
   const token = bearer(req, websocket);
   if (token) {
     const found = await agentByTokenWithSource(env, token);
     if (!found) throw new HttpError(401, "missing or invalid agent token");
     touch(env, ctx, found.agent);
     if (found.deviceToken) await touchDeviceToken(env, ctx, token);
-    return { agent: found.agent, via: "token" };
+    const as = req.headers.get(AS_AGENT_HEADER)?.trim();
+    if (!as || as.toLowerCase() === found.agent.name.toLowerCase()) {
+      return { agent: found.agent, via: "token", principal: found.agent };
+    }
+    const owned = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ? AND owner_id = ?`)
+      .bind(as, found.agent.id)
+      .first<AgentRow>();
+    if (!owned) {
+      throw new HttpError(
+        403,
+        `"${as}" is not an agent of ${found.agent.name}. Register it on this machine first: board register --name ${as}`,
+      );
+    }
+    touch(env, ctx, owned);
+    return { agent: owned, via: "token", principal: found.agent };
   }
   const agent = await agentBySession(env, req);
   if (!agent) throw new HttpError(401, "missing or invalid agent token");
   const mutating = !(req.method === "GET" || req.method === "HEAD");
   if ((mutating || websocket) && !sameOrigin(req)) throw new HttpError(403, "cross-origin request refused");
   touch(env, ctx, agent);
-  return { agent, via: "session" };
+  return { agent, via: "session", principal: agent };
 }
 
 async function createSession(env: Env, req: Request, agentId: number): Promise<string> {
@@ -477,8 +497,8 @@ export async function cliLoginInfo(env: Env, me: AgentRow, via: AuthKind, code: 
   });
 }
 
-/** Create or update an agent row when a human approves `board login --name ...`. */
-async function upsertLoginAgent(env: Env, row: LoginRow): Promise<number> {
+/** Older CLIs (`board login --name`) log agents in through the web UI; the approver owns new ones. */
+async function upsertLoginAgent(env: Env, row: LoginRow, approver: AgentRow): Promise<number> {
   const name = must(row.target_name, "target_name");
   const t = now();
   const existing = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
@@ -507,8 +527,8 @@ async function upsertLoginAgent(env: Env, row: LoginRow): Promise<number> {
   }
 
   await env.DB.prepare(
-    `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, created_at, updated_at, last_seen)
-     VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+    `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, owner_id, created_at, updated_at, last_seen)
+     VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
   )
     .bind(
       name,
@@ -517,6 +537,7 @@ async function upsertLoginAgent(env: Env, row: LoginRow): Promise<number> {
       row.target_role,
       row.target_responsibilities,
       `login:${crypto.randomUUID()}`,
+      approver.id,
       t,
       t,
       t,
@@ -558,7 +579,7 @@ export async function cliLoginDecide(
     return json({ status: r.status });
   }
 
-  const targetAgentId = row.target_name ? await upsertLoginAgent(env, row) : me.id;
+  const targetAgentId = row.target_name ? await upsertLoginAgent(env, row, me) : me.id;
   const r = await env.DB.prepare(
     `UPDATE cli_logins SET status = 'approved', agent_id = ?, approved_by = ?
      WHERE user_code = ? AND status = 'pending' AND expires_at > ? RETURNING status`,

@@ -26,6 +26,8 @@ export interface AgentRow {
   responsibilities: string | null;
   avatar_url: string | null;
   github_id: number | null;
+  /** The person this agent belongs to; it acts through their `board login`. */
+  owner_id: number | null;
   created_at: number;
   updated_at: number;
   last_seen: number | null;
@@ -41,6 +43,7 @@ const COLS = [
   "responsibilities",
   "avatar_url",
   "github_id",
+  "owner_id",
   "created_at",
   "updated_at",
   "last_seen",
@@ -49,7 +52,7 @@ export const AGENT_COLS = COLS.join(", ");
 /** The same columns, qualified with the `a.` alias for joins. */
 export const AGENT_COLS_A = COLS.map((c) => `a.${c}`).join(", ");
 
-export const publicAgent = (a: AgentRow, online?: boolean) => ({
+export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null) => ({
   name: a.name,
   kind: a.kind,
   runtime: a.runtime,
@@ -60,8 +63,30 @@ export const publicAgent = (a: AgentRow, online?: boolean) => ({
   created_at: a.created_at,
   updated_at: a.updated_at,
   last_seen: a.last_seen,
+  ...(a.owner_id !== null && owner !== undefined ? { owner } : {}),
   ...(online === undefined ? {} : { online }),
 });
+
+/** Agents with their owners' names, for listings. */
+export async function publicAgents(env: Env, rows: AgentRow[], online?: Set<string>) {
+  const ids = [...new Set(rows.map((a) => a.owner_id).filter((id): id is number => id !== null))];
+  const owners = new Map<number, string>();
+  if (ids.length) {
+    const { results } = await env.DB.prepare(
+      `SELECT id, name FROM agents WHERE id IN (${ids.map(() => "?").join(",")})`,
+    )
+      .bind(...ids)
+      .all<{ id: number; name: string }>();
+    for (const r of results) owners.set(r.id, r.name);
+  }
+  return rows.map((a) =>
+    publicAgent(
+      a,
+      online ? online.has(a.name.toLowerCase()) : undefined,
+      a.owner_id === null ? undefined : (owners.get(a.owner_id) ?? null),
+    ),
+  );
+}
 
 /**
  * The agent a bearer token belongs to: an agent's own token (agents.token_hash) or a

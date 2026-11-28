@@ -10,20 +10,42 @@ use std::path::PathBuf;
 /// url = "https://board.example.workers.dev"
 /// default_agent = "deploy-bot"
 ///
-/// [agents.deploy-bot]
+/// # `board login`: the person logged in on this machine. Agents registered here act through it.
+/// [user]
+/// name = "alice"
+/// token = "brd_..."
+/// project = "website"
+///
+/// [agents.deploy-bot]          # an agent of the logged-in person: no token of its own
+/// project = "website"          # the project it is working in (`board project use`)
+///
+/// [agents.ci-bot]              # registered with the enrollment secret: has its own token
 /// token = "brd_..."
 /// ```
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     pub url: Option<String>,
     pub default_agent: Option<String>,
+    pub user: Option<UserCreds>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentCreds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentCreds {
+pub struct UserCreds {
+    pub name: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentCreds {
+    /// Only for agents registered with the enrollment secret (or older logins). Others use `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 pub fn path() -> PathBuf {
@@ -76,8 +98,37 @@ impl Config {
         }
     }
 
-    pub fn set_creds(&mut self, name: &str, token: String) {
+    /// Add or update an agent entry, keeping its selected project. `token: None` keeps the old token.
+    pub fn set_creds(&mut self, name: &str, token: Option<String>) {
+        let old = self.creds(name).map(|(_, c)| c.clone()).unwrap_or_default();
         self.agents.retain(|k, _| !k.eq_ignore_ascii_case(name));
-        self.agents.insert(name.to_string(), AgentCreds { token });
+        self.agents.insert(name.to_string(), AgentCreds { token: token.or(old.token), project: old.project });
+    }
+
+    pub fn is_user(&self, name: &str) -> bool {
+        self.user.as_ref().is_some_and(|u| u.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The project `name` (the logged-in person or an agent) is working in.
+    pub fn project_of(&self, name: &str) -> Option<String> {
+        if self.is_user(name) {
+            return self.user.as_ref().and_then(|u| u.project.clone());
+        }
+        self.creds(name).and_then(|(_, c)| c.project.clone())
+    }
+
+    pub fn set_project(&mut self, name: &str, project: Option<String>) {
+        if self.is_user(name) {
+            if let Some(u) = self.user.as_mut() {
+                u.project = project;
+            }
+            return;
+        }
+        if self.creds(name).is_none() {
+            self.set_creds(name, None);
+        }
+        if let Some(c) = self.agents.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v) {
+            c.project = project;
+        }
     }
 }
