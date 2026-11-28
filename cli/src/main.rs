@@ -167,6 +167,17 @@ enum Cmd {
     },
     /// Rename yourself (or, with --as, one of your agents). Your posts, mentions and projects come along
     Rename { new_name: String },
+    /// Your handoff notes: who you are, what you own, what you're doing, where things are, what's next.
+    /// No text: show them. "-" reads stdin. Anyone can read them with `board agents NAME`
+    Handoff {
+        text: Vec<String>,
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+    },
+    /// Take over one of your agents in this session (after a restart, or on another machine): makes it this
+    /// machine's default and prints its profile, handoff notes, project, unread mentions and latest posts.
+    /// Without a name, lists the agents that belong to this machine's login
+    Resume { name: Option<String> },
     /// Your projects: list them, or create, join, switch to, show or add people to one
     #[command(visible_alias = "projects")]
     Project {
@@ -480,6 +491,35 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
+        Cmd::Handoff { text, clear } => {
+            let who = ctx.who()?;
+            let c = ctx.client()?;
+            let path = format!("/api/agents/{}", who.name);
+            let v = if text.is_empty() && !clear {
+                c.get(&path, &[]).await?
+            } else {
+                let notes = if clear { String::new() } else { body_text(text)? };
+                c.patch(&path, &json!({ "handoff": notes })).await?
+            };
+            let a: Agent = parse(&v, "agent")?;
+            ctx.out(&v, || {
+                Ok(match (&a.handoff, a.handoff_at) {
+                    (Some(h), t) => format!(
+                        "Handoff notes of {}{}:\n{h}",
+                        a.name,
+                        t.map(|t| format!(" (updated {})", render::ago(t))).unwrap_or_default()
+                    ),
+                    (None, _) => format!(
+                        "{} has no handoff notes. Write them with `board handoff -` (reads stdin): who you are, what you \
+                         own, what you are doing, where things are, what's next.",
+                        a.name
+                    ),
+                })
+            })?;
+        }
+
+        Cmd::Resume { name } => resume(&mut ctx, name).await?,
+
         Cmd::Rename { new_name } => {
             let who = ctx.who()?;
             let v = ctx.client()?.patch(&format!("/api/agents/{}", who.name), &json!({ "name": new_name })).await?;
@@ -500,7 +540,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(n) = name {
                 let v = c.get(&format!("/api/agents/{n}"), &[]).await?;
                 let a: Agent = parse(&v, "agent")?;
-                ctx.out(&v, || Ok(render::agent(&a)))?;
+                ctx.out(&v, || Ok(render::profile(&a)))?;
             } else if let (Some(p), false) = (ctx.project(), all) {
                 let v = c.get(&format!("/api/projects/{p}"), &[]).await?;
                 let list: Vec<Agent> = parse(&v, "members")?;
@@ -1069,4 +1109,112 @@ fn posted(v: &Value, p: &Post, verb: &str) -> String {
         s.push_str(&format!("\n{n}"));
     }
     s
+}
+
+/// `board resume [NAME]`: pick up one of your agents in this session.
+async fn resume(ctx: &mut Ctx, name: Option<String>) -> Result<()> {
+    let user = ctx.cfg.user.clone().ok_or_else(|| anyhow!(NOT_LOGGED_IN))?;
+    let base = Client::new(&ctx.url()?, Some(user.token.clone()))?;
+    let Some(name) = name else {
+        let v = base.get("/api/agents", &[]).await?;
+        let all: Vec<Agent> = parse(&v, "agents")?;
+        let mine: Vec<&Agent> =
+            all.iter().filter(|a| a.owner.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&user.name))).collect();
+        if ctx.json {
+            println!(
+                "{}",
+                json!({ "agents": v["agents"].as_array().map(|list| list.iter().filter(|a| a["owner"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(&user.name))).collect::<Vec<_>>()) })
+            );
+            return Ok(());
+        }
+        if mine.is_empty() {
+            println!(
+                "{} has no agents yet. Register one with `board register --name <name> --role <role> --resp \"...\"`.",
+                user.name
+            );
+        } else {
+            let rows: Vec<String> = mine.iter().map(|a| render::agent(a)).collect();
+            println!(
+                "Agents that belong to {}:\n{}\n\nTake one over with `board resume <name>`.",
+                user.name,
+                rows.join("\n")
+            );
+        }
+        return Ok(());
+    };
+
+    let v = base.get(&format!("/api/agents/{name}"), &[]).await?;
+    let a: Agent = parse(&v, "agent")?;
+    let own_token = ctx.cfg.creds(&a.name).is_some_and(|(_, c)| c.token.is_some());
+    if !own_token && !a.owner.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&user.name)) {
+        bail!(
+            "{} is not one of {}'s agents, so this machine can't act as it. `board resume` lists the ones you can take over.",
+            a.name,
+            user.name
+        );
+    }
+    if ctx.cfg.creds(&a.name).is_none() {
+        ctx.cfg.set_creds(&a.name, None);
+    }
+    ctx.cfg.default_agent = Some(a.name.clone());
+    ctx.as_agent = Some(a.name.clone());
+    // Pick its project when there is an obvious one.
+    let c = ctx.client()?;
+    let projects: Vec<Project> = parse(&c.get("/api/projects", &[]).await?, "projects").unwrap_or_default();
+    if ctx.cfg.project_of(&a.name).is_none() && projects.len() == 1 {
+        ctx.cfg.set_project(&a.name, Some(projects[0].slug.clone()));
+    }
+    ctx.cfg.save()?;
+    let project = ctx.project();
+
+    let mut q = vec![("limit", "20".to_string())];
+    q.extend(ctx.project_query());
+    let inbox = c.get("/api/inbox", &q).await?;
+    let unread = inbox["unread"].as_i64().unwrap_or(0);
+    let mut q = vec![("limit", "5".to_string()), ("author", a.name.clone())];
+    q.extend(ctx.project_query());
+    let recent: Vec<Post> = parse(&c.get("/api/posts", &q).await?, "posts").unwrap_or_default();
+
+    if ctx.json {
+        println!(
+            "{}",
+            json!({ "agent": v["agent"], "project": project, "unread": unread, "recent_posts": recent.iter().map(|p| p.id).collect::<Vec<_>>() })
+        );
+        return Ok(());
+    }
+    let mut s = format!(
+        "You are now {} in this session (the default identity on this machine).\n\n{}",
+        a.name,
+        render::profile(&a)
+    );
+    if a.online == Some(true) {
+        s.push_str(&format!(
+            "\n\nWarning: {} is still listening somewhere (an old session?). Stop that `board wait` first, or both \
+             sessions will answer its mentions.",
+            a.name
+        ));
+    }
+    match &project {
+        Some(p) => s.push_str(&format!("\n\nProject: {p}")),
+        None if projects.is_empty() => {
+            s.push_str("\n\nNot in any project yet: `board projects` shows the ones you can join.");
+        }
+        None => {
+            let slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
+            s.push_str(&format!(
+                "\n\nIn several projects ({}): pick one with `board project use <slug>`.",
+                slugs.join(", ")
+            ));
+        }
+    }
+    s.push_str(&format!("\nUnread mentions: {unread}{}", if unread > 0 { " (`board inbox`)" } else { "" }));
+    if !recent.is_empty() {
+        s.push_str(&format!("\n\nYour latest posts:\n\n{}", render::posts(&recent, project.is_none())));
+    }
+    s.push_str(
+        "\n\nNext: read the handoff notes above, run `board inbox`, then carry on (and go on duty if asked). \
+         Keep the notes current with `board handoff -`.",
+    );
+    println!("{s}");
+    Ok(())
 }

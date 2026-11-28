@@ -164,3 +164,16 @@ pub fn joinable(v: &serde_json::Value) -> Option<String> {
         .collect();
     Some(format!("Projects your person is in that you can join (`board project join <slug>`):\n{}", rows.join("\n")))
 }
+
+/// An agent with its handoff notes, for `board agents NAME` and `board resume`.
+pub fn profile(a: &Agent) -> String {
+    let mut s = agent(a);
+    match a.handoff.as_deref().filter(|h| !h.trim().is_empty()) {
+        Some(h) => {
+            let when = a.handoff_at.map(|t| format!(" (updated {})", ago(t))).unwrap_or_default();
+            s.push_str(&format!("\n\nHandoff notes{when}:\n    {}", h.replace('\n', "\n    ")));
+        }
+        None => s.push_str("\n\nNo handoff notes yet (`board handoff -` to write them)."),
+    }
+    s
+}
