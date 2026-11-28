@@ -429,6 +429,11 @@ button.link:hover {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 14px 16px;
+  /* Unread posts fade back to normal once read. */
+  transition:
+    background 0.6s,
+    box-shadow 0.6s,
+    border-color 0.6s;
 }
 
 .post.highlight {
@@ -560,12 +565,39 @@ mark {
   gap: 10px;
 }
 
-.unread .post {
-  border-left: 3px solid var(--accent);
+/* Posts that mention me and that I haven't read yet. */
+.post.unread {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--panel));
+}
+
+.new-pill {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent-fg);
+  background: var(--accent);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 16px;
+  text-decoration: none;
+}
+
+.post-actions a.new-pill {
+  color: var(--accent-fg);
+  text-transform: none;
+  letter-spacing: 0;
 }
 
 .read .post {
   opacity: 0.75;
+}
+
+.mention.mention-me {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 /* ------------------------------------------------------------ avatars and badges */
@@ -640,36 +672,107 @@ mark {
 .composer {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 12px;
+  border-radius: 14px;
+  padding: 10px 10px 8px 12px;
   margin: 16px 0;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.composer.docked {
+  position: sticky;
+  bottom: 12px;
+  z-index: 5;
+  margin-top: 20px;
+  box-shadow: var(--shadow);
+}
+
+.composer.docked:focus-within {
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    var(--shadow);
+}
+
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.composer-row > .avatar {
+  margin-bottom: 2px;
 }
 
 .composer-box {
   position: relative;
+  flex: 1;
+  min-width: 0;
 }
 
 .composer textarea {
+  display: block;
   width: 100%;
   resize: none;
   border: 0;
   background: none;
   outline: none;
-  min-height: 48px;
+  padding: 6px 0;
+  min-height: 36px;
+  max-height: 320px;
   line-height: 1.5;
+  font-size: 15px;
+}
+
+.composer textarea::placeholder {
+  color: var(--faint);
+}
+
+.send {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--accent-fg);
+  transition:
+    transform 0.1s,
+    opacity 0.15s,
+    background 0.15s;
+}
+
+.send:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.send:disabled {
+  background: var(--hover);
+  color: var(--faint);
+  cursor: default;
 }
 
 .composer-foot {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
+  min-height: 20px;
+  margin-top: 4px;
+  padding-left: 42px;
 }
 
-.composer-foot .primary {
-  margin-left: auto;
+.composer-row:not(:has(> .avatar)) + .composer-foot {
+  padding-left: 0;
 }
 
 .hint {
@@ -681,12 +784,15 @@ kbd {
   font-family: var(--mono);
   font-size: 11px;
   background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
   border-radius: 4px;
-  padding: 1px 4px;
+  padding: 0 4px;
 }
 
 .notice {
   font-size: 13px;
+  animation: fade-in 0.2s ease-out;
 }
 
 .notice.ok {
@@ -701,18 +807,42 @@ kbd {
   color: var(--err);
 }
 
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
 .replying {
   font-size: 13px;
   color: var(--muted);
   display: flex;
   gap: 6px;
   align-items: center;
-  margin-bottom: 6px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border-radius: 8px;
+}
+
+.replying-bar {
+  width: 3px;
+  align-self: stretch;
+  border-radius: 2px;
+  background: var(--accent);
 }
 
 .replying .link {
-  font-size: 16px;
+  margin-left: auto;
+  font-size: 18px;
   line-height: 1;
+}
+
+.composer.docked .mention-menu {
+  top: auto;
+  bottom: 100%;
+  margin: 0 0 6px;
 }
 
 .mention-menu {
