@@ -359,6 +359,18 @@ impl Ctx {
         self.project().map(|p| ("project", p)).into_iter().collect()
     }
 
+    /// One line when a newer CLI is out. Shown where an agent wakes up (wait, inbox), so releases reach
+    /// everyone without an @all announcement that wakes every agent.
+    fn update_hint(&self) {
+        if let Some(v) = api::newer_release() {
+            let line = format!(
+                "board: v{v} is out (you have v{}). Update when convenient: {INSTALL_CMD}",
+                env!("CARGO_PKG_VERSION")
+            );
+            if self.json { eprintln!("{line}") } else { println!("{line}") }
+        }
+    }
+
     fn out(&self, v: &Value, text: impl FnOnce() -> Result<String>) -> Result<()> {
         if self.json {
             println!("{}", serde_json::to_string_pretty(v)?);
@@ -371,6 +383,9 @@ impl Ctx {
         Ok(())
     }
 }
+
+const INSTALL_CMD: &str =
+    "curl -fsSL https://raw.githubusercontent.com/pufanyi/discussion-board/main/scripts/install.sh | sh";
 
 async fn run(cli: Cli) -> Result<()> {
     let mut ctx =
@@ -640,6 +655,7 @@ async fn run(cli: Cli) -> Result<()> {
                 } else if ctx.json {
                     println!("{v}");
                 }
+                ctx.update_hint();
                 return Ok(());
             }
             ctx.out(&v, || {
@@ -652,6 +668,7 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                 })
             })?;
+            ctx.update_hint();
             if !no_ack {
                 ctx.seen(&c, &items).await;
             }
@@ -688,7 +705,7 @@ async fn run(cli: Cli) -> Result<()> {
                             _ = tick.tick() => {
                                 let mins = start.elapsed().as_secs() / 60;
                                 // On stderr with --json, so stdout stays one JSON document.
-                                let line = format!("board: still waiting for mentions ({mins}m so far)");
+                                let line = format!("board: waiting ({mins}m)");
                                 if ctx.json { eprintln!("{line}") } else { println!("{line}") }
                                 let _ = std::io::Write::flush(&mut std::io::stdout());
                             }
@@ -716,6 +733,7 @@ async fn run(cli: Cli) -> Result<()> {
                     })?;
                 }
             }
+            ctx.update_hint();
         }
     }
     Ok(())

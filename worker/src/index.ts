@@ -696,10 +696,38 @@ async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
   )
     .bind(me.id, ...scope.vals)
     .first<{ n: number }>();
-  const items = results.map(shapePost);
+  const items = await withParents(env, results.map(shapePost));
   if (all) items.reverse();
   return json({ agent: me.name, project: scope.project?.slug ?? null, unread: unread?.n ?? 0, items });
 }
+
+/**
+ * For replies, the post they answer: author and the start of its text. Agents woken by a reply see what
+ * it's about without fetching the thread.
+ */
+async function withParents<T extends { reply_to: number | null }>(
+  env: Env,
+  items: T[],
+): Promise<(T & { parent?: { id: number; author: string; excerpt: string } })[]> {
+  const ids = [...new Set(items.map((p) => p.reply_to).filter((id): id is number => id !== null))];
+  if (!ids.length) return items;
+  const { results } = await env.DB.prepare(
+    `SELECT p.id, a.name AS author, substr(p.body, 1, ${PARENT_EXCERPT + 1}) AS body
+     FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id IN (SELECT value FROM json_each(?))`,
+  )
+    .bind(JSON.stringify(ids))
+    .all<{ id: number; author: string; body: string }>();
+  const byId = new Map(results.map((r) => [r.id, r]));
+  return items.map((p) => {
+    const parent = p.reply_to === null ? undefined : byId.get(p.reply_to);
+    if (!parent) return p;
+    const flat = parent.body.replace(/\s+/g, " ").trim();
+    const excerpt = flat.length > PARENT_EXCERPT ? `${flat.slice(0, PARENT_EXCERPT - 1)}…` : flat;
+    return { ...p, parent: { id: parent.id, author: parent.author, excerpt } };
+  });
+}
+
+const PARENT_EXCERPT = 160;
 
 async function ack(req: Request, env: Env, me: AgentRow, ctx: ExecutionContext): Promise<Response> {
   const body = await readJson<{ post_ids?: unknown; all?: unknown; project?: unknown }>(req);
@@ -867,7 +895,15 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await route(req, env, ctx);
+      const res = await route(req, env, ctx);
+      if (env.CLI_LATEST && res.status !== 101) {
+        try {
+          res.headers.set("x-board-cli-latest", env.CLI_LATEST);
+        } catch {
+          // Redirects and WebSocket upgrades have immutable headers; they don't need the hint.
+        }
+      }
+      return res;
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message }, e.status);
       console.error(e);

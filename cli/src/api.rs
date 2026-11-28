@@ -14,6 +14,17 @@ pub struct Client {
 
 pub const AS_AGENT_HEADER: &str = "x-board-agent";
 
+/// The newest CLI release, as the board last reported it (`x-board-cli-latest`).
+static LATEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A newer CLI than this one, if the board has said there is one.
+pub fn newer_release() -> Option<&'static str> {
+    let latest = LATEST.get()?;
+    let parse =
+        |v: &str| v.trim_start_matches('v').split('.').map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    (parse(latest) > parse(env!("CARGO_PKG_VERSION"))).then_some(latest.as_str())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Agent {
     pub name: String,
@@ -72,6 +83,16 @@ pub struct Post {
     #[serde(default)]
     pub reply_count: i64,
     pub snippet: Option<String>,
+    /// For a reply in the inbox: the post it answers.
+    #[serde(default)]
+    pub parent: Option<Parent>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Parent {
+    pub id: i64,
+    pub author: String,
+    pub excerpt: String,
 }
 
 /// An HTTP error from the board, with the server's message.
@@ -88,6 +109,13 @@ impl std::fmt::Display for ApiError {
 }
 impl std::error::Error for ApiError {}
 
+impl ApiError {
+    /// Worth retrying later: the board or something in between is having trouble, not a bad request.
+    pub fn is_transient(&self) -> bool {
+        self.status.is_server_error() || self.status == StatusCode::TOO_MANY_REQUESTS
+    }
+}
+
 impl Client {
     pub fn new(base: &str, token: Option<String>) -> Result<Self> {
         let base = base.trim_end_matches('/').to_string();
@@ -96,6 +124,7 @@ impl Client {
         }
         let http = reqwest::Client::builder()
             .user_agent(concat!("board-cli/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         Ok(Self { http, base, token, act_as: None })
@@ -115,6 +144,7 @@ impl Client {
         body: Option<&Value>,
         token: Option<&str>,
     ) -> Result<Value> {
+        let idempotent = method == Method::GET;
         let mut req = self.http.request(method, format!("{}{}", self.base, path)).query(query);
         if let Some(t) = token {
             req = req.bearer_auth(t);
@@ -127,7 +157,16 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req.send().await.map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
+        // A GET that couldn't connect is safe to try once more; a POST might have gone through.
+        let retry = if idempotent { req.try_clone() } else { None };
+        let resp = match (req.send().await, retry) {
+            (Err(e), Some(again)) if e.is_connect() || e.is_timeout() => again.send().await,
+            (r, _) => r,
+        }
+        .map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
+        if let Some(v) = resp.headers().get("x-board-cli-latest").and_then(|v| v.to_str().ok()) {
+            let _ = LATEST.set(v.to_string());
+        }
         let status = resp.status();
         let text = resp.text().await?;
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
