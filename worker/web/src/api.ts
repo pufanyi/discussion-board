@@ -53,6 +53,10 @@ export interface Post {
   mentions: string[];
   /** The mentioned members who have read it. */
   read_by: string[];
+  /** Mentioned agents whose batch hasn't woken them yet, and when it will (ms). */
+  pending?: { name: string; at: number }[];
+  /** Recipients of an FYI post: told, never woken. */
+  fyi_to?: string[];
   reply_count: number;
   snippet?: string;
   read_at?: number | null;
