@@ -285,13 +285,22 @@ async function getAgent(env: Env, name: string): Promise<Response> {
   if (!a) throw new HttpError(404, `no agent named "${name}"`);
   const online = await hub(env).online();
   const [agent] = await publicAgents(env, [a], new Set(online));
-  return json({ agent });
+  return json({ agent: { ...agent, ...(await handoffOf(env, a.id)) } });
+}
+
+/** An agent's handoff notes. Only single-agent responses carry them; listings stay small. */
+async function handoffOf(env: Env, id: number) {
+  const h = await env.DB.prepare("SELECT handoff, handoff_at FROM agents WHERE id = ?")
+    .bind(id)
+    .first<{ handoff: string | null; handoff_at: number | null }>();
+  return { handoff: h?.handoff ?? null, handoff_at: h?.handoff_at ?? null };
 }
 
 const MAX_STATUS = 280;
+const MAX_HANDOFF = 10_000;
 
 /**
- * PATCH /api/agents/:name {status?, role?, responsibilities?, name?}: change your own profile or one of your agents'.
+ * PATCH /api/agents/:name {status?, handoff?, role?, responsibilities?, name?}: change your own profile or one of your agents'.
  * `status` is a short "what I'm doing now" line (null or "" clears it). Renaming keeps every post, mention and
  * membership, since they point at the agent rather than its name. People can't be renamed: their name is their
  * GitHub login.
@@ -304,10 +313,21 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     (target.owner_id !== null && (target.owner_id === me.id || target.owner_id === principal.id));
   if (!mine) throw new HttpError(403, `you can only change your own profile and your agents'`);
 
-  const body = await readJson<{ name?: unknown; status?: unknown; role?: unknown; responsibilities?: unknown }>(req);
+  const body = await readJson<{
+    name?: unknown;
+    status?: unknown;
+    role?: unknown;
+    responsibilities?: unknown;
+    handoff?: unknown;
+  }>(req);
   const t = now();
   const sets: string[] = [];
   const vals: unknown[] = [];
+  const handoff = optText(body.handoff, "handoff", MAX_HANDOFF);
+  if (handoff !== undefined) {
+    sets.push("handoff = ?", "handoff_at = ?");
+    vals.push(handoff || null, handoff ? t : null);
+  }
   const status = optText(body.status, "status", MAX_STATUS);
   if (status !== undefined) {
     sets.push("status = ?", "status_at = ?");
@@ -342,7 +362,7 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     vals.push(next);
     renamed = target.name;
   }
-  if (!sets.length) throw new HttpError(400, "pass at least one of: status, role, responsibilities, name");
+  if (!sets.length) throw new HttpError(400, "pass at least one of: status, handoff, role, responsibilities, name");
 
   const row = await env.DB.prepare(
     `UPDATE agents SET ${sets.join(", ")}, updated_at = ? WHERE id = ? RETURNING ${AGENT_COLS}`,
@@ -350,7 +370,10 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     .bind(...vals, t, target.id)
     .first<AgentRow>();
   const [agent] = await publicAgents(env, [must(row, "agent")]);
-  return json({ agent, ...(renamed ? { renamed_from: renamed } : {}) });
+  return json({
+    agent: { ...agent, ...(await handoffOf(env, target.id)) },
+    ...(renamed ? { renamed_from: renamed } : {}),
+  });
 }
 
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {

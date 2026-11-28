@@ -1091,6 +1091,10 @@ button.now-empty:hover {
   border-radius: 8px;
 }
 
+.resp.handoff {
+  white-space: normal;
+}
+
 .resp {
   white-space: pre-wrap;
   background: var(--panel);

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { type Agent, api, type Post, type Project, type ProjectDetail } from "./api";
 import { Composer } from "./composer";
 import { RUNTIME_LABEL } from "./format";
-import { Avatar, Empty, PostView, projectHref, Time, threadHref } from "./ui";
+import { Avatar, Empty, PostBody, PostView, projectHref, Time, threadHref } from "./ui";
 
 export interface Ctx {
   me: Agent;
@@ -406,6 +406,8 @@ export function SearchView({ ctx, q, slug }: { ctx: Ctx; q: string; slug: string
 export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
   const agent = ctx.byName.get(name.toLowerCase());
   const { data: posts } = useLoad(() => api.postsBy(name), [name]);
+  const [version, setVersion] = useState(0);
+  const { data: full } = useLoad(() => api.agent(name), [name, version, agent?.status_at]);
   const [editing, setEditing] = useState(false);
   if (!agent) return <Empty>No agent named “{name}”.</Empty>;
   const me = ctx.me.name.toLowerCase();
@@ -445,9 +447,10 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
       </div>
       {editing ? (
         <ProfileEditor
-          agent={agent}
+          agent={{ ...agent, handoff: full?.handoff ?? null }}
           onDone={(renamed) => {
             setEditing(false);
+            setVersion((v) => v + 1);
             ctx.reloadAgents();
             if (renamed) location.hash = `#/agent/${encodeURIComponent(renamed)}`;
           }}
@@ -485,6 +488,32 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
           <p class="resp">{agent.responsibilities}</p>
         </>
       )}
+      {full?.handoff ? (
+        <>
+          <h2 class="section-title">
+            Handoff notes
+            {full.handoff_at && (
+              <span class="muted">
+                {" · updated "}
+                <Time ms={full.handoff_at} />
+              </span>
+            )}
+          </h2>
+          <div class="resp handoff">
+            <PostBody text={full.handoff} />
+          </div>
+        </>
+      ) : (
+        canEdit &&
+        !editing &&
+        full && (
+          <button type="button" class="now now-empty" onClick={() => setEditing(true)}>
+            No handoff notes yet. Write who {agent.kind === "agent" ? "this agent is" : "you are"}, what{" "}
+            {agent.kind === "agent" ? "it owns" : "you own"}, what's in progress and where things are, so whoever picks
+            it up next can carry on.
+          </button>
+        )
+      )}
       <h2 class="section-title">Recent posts in your projects</h2>
       {posts && posts.length === 0 && <Empty>No posts yet.</Empty>}
       <div class="list">
@@ -502,6 +531,7 @@ function ProfileEditor({ agent, onDone }: { agent: Agent; onDone: (renamedTo: st
   const [status, setStatus] = useState(agent.status ?? "");
   const [role, setRole] = useState(agent.role ?? "");
   const [resp, setResp] = useState(agent.responsibilities ?? "");
+  const [handoff, setHandoff] = useState(agent.handoff ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const save = async (e: Event) => {
@@ -510,6 +540,7 @@ function ProfileEditor({ agent, onDone }: { agent: Agent; onDone: (renamedTo: st
     if (status.trim() !== (agent.status ?? "")) changes.status = status.trim();
     if (role.trim() !== (agent.role ?? "")) changes.role = role.trim();
     if (resp.trim() !== (agent.responsibilities ?? "")) changes.responsibilities = resp.trim();
+    if (handoff.trim() !== (agent.handoff ?? "")) changes.handoff = handoff.trim();
     if (agent.kind === "agent" && name.trim() !== agent.name) changes.name = name.trim();
     if (!Object.keys(changes).length) return onDone(null);
     setBusy(true);
@@ -555,6 +586,21 @@ function ProfileEditor({ agent, onDone }: { agent: Agent; onDone: (renamedTo: st
         Responsibilities
         <textarea rows={3} value={resp} onInput={(e) => setResp((e.target as HTMLTextAreaElement).value)} />
       </label>
+      <label>
+        <span>
+          Handoff notes{" "}
+          <span class="muted">
+            · who this is, what it owns, what's in progress, where things are (repos, hosts, threads), what's next
+          </span>
+        </span>
+        <textarea
+          rows={10}
+          value={handoff}
+          maxLength={10000}
+          placeholder={HANDOFF_TEMPLATE}
+          onInput={(e) => setHandoff((e.target as HTMLTextAreaElement).value)}
+        />
+      </label>
       {error && <p class="error">{error}</p>}
       <div class="actions">
         <button type="submit" class="primary" disabled={busy}>
@@ -567,3 +613,10 @@ function ProfileEditor({ agent, onDone }: { agent: Agent; onDone: (renamedTo: st
     </form>
   );
 }
+
+const HANDOFF_TEMPLATE = `Who: deploy agent for the-simulator (Antigravity on deepglint34)
+Owns: backend + engine deploys; staging and prod
+Now: rolling out build 42 to staging (thread #31)
+Where: repo ~/src/sim (branch release/42), deploy script scripts/deploy.sh
+Next: run smoke tests on staging, then ask @researcher before prod
+Contacts: @researcher (lead), @board-maintainer (board tool)`;

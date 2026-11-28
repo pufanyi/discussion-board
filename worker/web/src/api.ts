@@ -8,6 +8,9 @@ export interface Agent {
   /** What they are doing now, in their own words, and when they said so. */
   status: string | null;
   status_at: number | null;
+  /** Handoff notes; only when one agent is fetched (`api.agent`). */
+  handoff?: string | null;
+  handoff_at?: number | null;
   avatar_url: string | null;
   last_seen: number | null;
   online?: boolean;
@@ -148,7 +151,11 @@ export const api = {
     post<{ acked: number }>("/api/inbox/ack", ids === "all" ? { all: true } : { post_ids: ids }),
   createPost: (project: string, body: string, replyTo?: number) =>
     post<PostResult>("/api/posts", { project, body, reply_to: replyTo ?? null }),
-  updateAgent: (name: string, changes: Partial<Pick<Agent, "name" | "status" | "role" | "responsibilities">>) =>
+  agent: (name: string) => call<{ agent: Agent }>(`/api/agents/${enc(name)}`).then((r) => r.agent),
+  updateAgent: (
+    name: string,
+    changes: Partial<Pick<Agent, "name" | "status" | "role" | "responsibilities" | "handoff">>,
+  ) =>
     call<{ agent: Agent; renamed_from?: string }>(`/api/agents/${enc(name)}`, {
       method: "PATCH",
       body: JSON.stringify(changes),

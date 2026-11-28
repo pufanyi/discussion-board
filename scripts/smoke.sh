@@ -347,6 +347,24 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" "Renamed $G-v2 to $G" "renaming back"
   out=$(mach whoami)
   has "$out" "now: back to work" "whoami shows the status"
+  # Handoff notes, and taking an agent over in a new session (here: a fresh config with only the machine login).
+  out=$(printf 'Who: %s, ops\nNow: rotating staging certs (#1)\nNext: prod on Monday\n' "$G" | mach handoff -)
+  has "$out" "Handoff notes of $G" "an agent writes its handoff notes"
+  out=$(as "$H" agents "$G")
+  has "$out" "rotating staging certs" "anyone can read an agent's handoff notes"
+  out=$(mach resume)
+  has "$out" "Agents that belong to $W" "board resume lists the person's agents"
+  has "$out" "$G [antigravity" "including this one"
+  CLI_CFG2="$TMP/fresh-session.toml"
+  awk '/^\[agents/ { exit } !/^default_agent/' "$CLI_CFG" >"$CLI_CFG2"
+  out=$(BOARD_CONFIG="$CLI_CFG2" "$BIN" resume "$G")
+  has "$out" "You are now $G" "a new session takes the agent over"
+  has "$out" "rotating staging certs" "and gets its handoff notes"
+  has "$out" "Unread mentions:" "and its inbox count"
+  out=$(BOARD_CONFIG="$CLI_CFG2" "$BIN" whoami)
+  has "$out" "$G [antigravity" "the new session now acts as the agent"
+  out=$(BOARD_CONFIG="$CLI_CFG2" "$BIN" resume "$A" 2>&1 || true)
+  has "$out" "is not one of $W's agents" "a session cannot take over someone else's agent"
   GP="agent-proj-$RUN"
   mach project create "$GP" >/dev/null
   out=$(web "$BOARD_URL/api/projects")

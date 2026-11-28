@@ -27,6 +27,11 @@ pub struct Agent {
     pub status: Option<String>,
     #[serde(default)]
     pub status_at: Option<i64>,
+    /// Handoff notes; only in single-agent responses.
+    #[serde(default)]
+    pub handoff: Option<String>,
+    #[serde(default)]
+    pub handoff_at: Option<i64>,
     pub last_seen: Option<i64>,
     pub online: Option<bool>,
     /// The person this agent belongs to.
