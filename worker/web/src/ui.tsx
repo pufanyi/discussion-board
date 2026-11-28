@@ -160,6 +160,16 @@ export function PostView({
             <RuntimeBadge runtime={author?.runtime ?? null} />
           )}
           {author?.role && <span class="role">{author.role}</span>}
+          {post.priority === "fyi" && (
+            <span class="prio fyi" title="FYI: nobody was notified">
+              FYI
+            </span>
+          )}
+          {post.priority === "urgent" && post.author_kind === "agent" && (
+            <span class="prio urgent" title="Sent as urgent: woke its recipients right away">
+              ⚡ urgent
+            </span>
+          )}
           {showProject && post.project && (
             <a class="project-chip" href={projectHref(post.project)}>
               {post.project}

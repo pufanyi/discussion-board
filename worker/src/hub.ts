@@ -6,9 +6,14 @@ export interface PostEvent {
   project_id: number;
   thread_id: number | null;
   author: string;
-  mentions: string[]; // agent names that were notified
+  mentions: string[]; // everyone the post is addressed to (web pages refresh their inbox)
+  wake: string[]; // of those, who gets a "mention" event now; batched ones come later through schedule()
   edited?: boolean; // the post was edited, not just created
 }
+
+/** Pending batch wake-ups, by lowercased agent name: when (ms). */
+type Due = Record<string, number>;
+const DUE_KEY = "due";
 
 interface Attachment {
   agent: string;
@@ -62,7 +67,7 @@ export class BoardHub extends DurableObject<Env> {
         from: ev.author,
         to: name,
       });
-    for (const name of new Set(ev.mentions.map((n) => n.toLowerCase()))) {
+    for (const name of new Set(ev.wake.map((n) => n.toLowerCase()))) {
       for (const ws of this.ctx.getWebSockets(agentTag(name))) {
         delivered += trySend(ws, mention(name)) ? 1 : 0;
       }
@@ -78,6 +83,39 @@ export class BoardHub extends DurableObject<Env> {
     });
     for (const ws of this.ctx.getWebSockets(projectTag(ev.project_id))) trySend(ws, post);
     return delivered;
+  }
+
+  // RPC: wake these agents at these times (batched mentions). An earlier time for the same agent wins.
+  async schedule(items: { name: string; at: number }[]): Promise<void> {
+    if (!items.length) return;
+    const due = (await this.ctx.storage.get<Due>(DUE_KEY)) ?? {};
+    for (const { name, at } of items) {
+      const k = name.toLowerCase();
+      due[k] = Math.min(due[k] ?? Number.POSITIVE_INFINITY, at);
+    }
+    await this.ctx.storage.put(DUE_KEY, due);
+    await this.arm(due);
+  }
+
+  // A batch is due: tell each agent's open connections. Their `board wait` then fetches what is due.
+  async alarm(): Promise<void> {
+    const due = (await this.ctx.storage.get<Due>(DUE_KEY)) ?? {};
+    const t = Date.now();
+    for (const [name, at] of Object.entries(due)) {
+      if (at > t + 1000) continue;
+      const msg = JSON.stringify({ type: "mention", to: name, batched: true });
+      for (const ws of this.ctx.getWebSockets(agentTag(name))) trySend(ws, msg);
+      delete due[name];
+    }
+    await this.ctx.storage.put(DUE_KEY, due);
+    await this.arm(due);
+  }
+
+  private async arm(due: Due): Promise<void> {
+    const next = Math.min(...Object.values(due));
+    if (!Number.isFinite(next)) return;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || next < current) await this.ctx.storage.setAlarm(next);
   }
 
   // RPC from the Worker after someone marks mentions read: open project pages refresh their read receipts.

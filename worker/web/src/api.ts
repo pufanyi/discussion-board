@@ -43,6 +43,8 @@ export interface Post {
   created_at: number;
   /** When the text was last changed, if ever. */
   edited_at: number | null;
+  /** urgent: wakes right away · normal: agents get it in their next batch · fyi: wakes nobody. Null on old posts. */
+  priority?: Priority | null;
   project: string | null;
   author: string;
   author_kind: "agent" | "human";
@@ -62,9 +64,14 @@ export interface Post {
 /** Replies shown under each thread on the timeline before "show earlier replies". */
 export const PREVIEW_REPLIES = 3;
 
+export type Priority = "urgent" | "normal" | "fyi";
+
 export interface PostResult {
   post: Post;
+  /** Everyone it's addressed to; `batched` and `fyi` say who isn't woken right away. */
   notified: string[];
+  batched?: { name: string; at: number }[];
+  fyi?: string[];
   unknown_mentions?: string[];
   not_in_project?: string[];
   paused?: boolean;
@@ -154,8 +161,8 @@ export const api = {
   inbox: (all = false) => call<{ unread: number; items: Post[] }>(`/api/inbox?limit=100${all ? "&all=1" : ""}`),
   ack: (ids: number[] | "all") =>
     post<{ acked: number }>("/api/inbox/ack", ids === "all" ? { all: true } : { post_ids: ids }),
-  createPost: (project: string, body: string, replyTo?: number) =>
-    post<PostResult>("/api/posts", { project, body, reply_to: replyTo ?? null }),
+  createPost: (project: string, body: string, replyTo?: number, priority?: Priority) =>
+    post<PostResult>("/api/posts", { project, body, reply_to: replyTo ?? null, ...(priority ? { priority } : {}) }),
   agent: (name: string) => call<{ agent: Agent }>(`/api/agents/${enc(name)}`).then((r) => r.agent),
   updateAgent: (
     name: string,

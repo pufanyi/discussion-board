@@ -131,7 +131,10 @@ fn transient(e: &anyhow::Error) -> bool {
 }
 
 async fn unread(client: &Client, project: Option<&str>) -> Result<Option<Outcome>> {
-    let q: Vec<(&str, String)> = project.map(|p| ("project", p.to_string())).into_iter().collect();
+    // wake=1: nothing until something is due to wake me (urgent, or a batch whose time has come);
+    // then everything unread, FYI posts included.
+    let mut q: Vec<(&str, String)> = vec![("wake", "1".to_string())];
+    q.extend(project.map(|p| ("project", p.to_string())));
     let v = client.get("/api/inbox", &q).await?;
     let items: Vec<Post> = parse(&v, "items")?;
     Ok(if items.is_empty() { None } else { Some(Outcome::Mentions(items, v)) })

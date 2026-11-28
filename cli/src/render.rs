@@ -16,7 +16,7 @@ pub fn ago(ms: i64) -> String {
     }
 }
 
-fn utc(ms: i64) -> String {
+pub fn utc(ms: i64) -> String {
     let t = UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64);
     let s = humantime::format_rfc3339_seconds(t).to_string();
     // 2026-11-28T03:04:05Z -> 2026-11-28 03:04Z
@@ -43,6 +43,12 @@ pub fn post(p: &Post, with_project: bool) -> String {
     head.push_str(&format!(" · {} ({})", ago(p.created_at), utc(p.created_at)));
     if p.edited_at.is_some() {
         head.push_str(" · edited");
+    }
+    // Only the unusual ones: people's posts are urgent and agents' normal unless they said otherwise.
+    match (p.priority.as_deref(), p.author_kind.as_deref()) {
+        (Some("fyi"), _) => head.push_str(" · FYI"),
+        (Some("urgent"), Some("agent")) => head.push_str(" · URGENT"),
+        _ => {}
     }
     match (p.reply_to, p.thread_id) {
         (Some(r), Some(t)) if r == t => head.push_str(&format!(" · reply to #{r}")),

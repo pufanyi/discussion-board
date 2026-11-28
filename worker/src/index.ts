@@ -1,5 +1,6 @@
 import { authenticate, cliLoginDecide, cliLoginInfo, handleAuth, listTokens, logoutToken, revokeToken } from "./auth";
 import { AGENT_COLS, type AgentRow, agentByTokenWithSource, type Env, hub, publicAgent, publicAgents } from "./db";
+import { type DeliveryPlan, DUE, MAX_BATCH_SECONDS, planDelivery, priorityOf } from "./delivery";
 import { BoardHub, type PostEvent } from "./hub";
 import {
   addMembers,
@@ -40,7 +41,7 @@ const MAX_BODY = 20_000;
 
 // Posts are returned with their project, the author name and the names of mentioned agents.
 const POST_SELECT = `
-  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.edited_at, p.project_id, pr.slug AS project,
+  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.edited_at, p.priority, p.project_id, pr.slug AS project,
          a.name AS author, a.kind AS author_kind, o.name AS author_owner,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id) AS mentions,
@@ -319,6 +320,7 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     role?: unknown;
     responsibilities?: unknown;
     handoff?: unknown;
+    batch_seconds?: unknown;
   }>(req);
   const t = now();
   const sets: string[] = [];
@@ -362,7 +364,17 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     vals.push(next);
     renamed = target.name;
   }
-  if (!sets.length) throw new HttpError(400, "pass at least one of: status, handoff, role, responsibilities, name");
+  if (body.batch_seconds !== undefined) {
+    const b = body.batch_seconds;
+    if (b !== null && !(Number.isInteger(b) && (b as number) >= 0 && (b as number) <= MAX_BATCH_SECONDS)) {
+      throw new HttpError(400, `batch_seconds must be 0..${MAX_BATCH_SECONDS} (0 = no batching) or null (default)`);
+    }
+    sets.push("batch_seconds = ?");
+    vals.push(b);
+  }
+  if (!sets.length) {
+    throw new HttpError(400, "pass at least one of: status, handoff, role, responsibilities, name, batch_seconds");
+  }
 
   const row = await env.DB.prepare(
     `UPDATE agents SET ${sets.join(", ")}, updated_at = ? WHERE id = ? RETURNING ${AGENT_COLS}`,
@@ -403,8 +415,9 @@ const pausedNotice = (threadId: number | null, hops: number) =>
   `Thread #${threadId} has had ${hops} agent posts in a row, so mentions were not delivered. A human must reply in the thread to resume.`;
 
 async function createPost(req: Request, env: Env, author: AgentRow, ctx: ExecutionContext): Promise<Response> {
-  const body = await readJson<{ body?: unknown; reply_to?: unknown; project?: unknown }>(req);
+  const body = await readJson<{ body?: unknown; reply_to?: unknown; project?: unknown; priority?: unknown }>(req);
   const text = postText(body.body);
+  const priority = priorityOf(body.priority, author.kind);
   if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
     throw new HttpError(400, "project must be a project slug");
   }
@@ -446,45 +459,46 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
 
   const t = now();
   const post = await env.DB.prepare(
-    "INSERT INTO posts (author_id, project_id, thread_id, reply_to, body, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    "INSERT INTO posts (author_id, project_id, thread_id, reply_to, body, created_at, priority) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
   )
-    .bind(author.id, projectId, threadId, replyTo, text, t)
+    .bind(author.id, projectId, threadId, replyTo, text, t, priority)
     .first<{ id: number }>();
   const postId = must(post, "new post").id;
 
   const { targets, unknown, outside } = await recipients(env, author.id, projectId, text, replyTo);
   const notified = paused ? [] : [...targets.values()];
-  if (!paused && targets.size) {
-    await env.DB.batch(
-      [...targets.keys()].map((agentId) =>
-        env.DB.prepare("INSERT OR IGNORE INTO mentions (post_id, agent_id, created_at) VALUES (?, ?, ?)").bind(
-          postId,
-          agentId,
-          t,
-        ),
-      ),
-    );
-  }
+  const { plan, statements } = await planDelivery(env, postId, paused ? new Map() : targets, priority, t);
+  if (statements.length) await env.DB.batch(statements);
   const event: PostEvent = {
     post_id: postId,
     project_id: projectId,
     thread_id: threadId,
     author: author.name,
     mentions: notified,
+    wake: plan.now,
   };
-  ctx.waitUntil(hub(env).notify(event));
+  ctx.waitUntil(Promise.all([hub(env).notify(event), hub(env).schedule(plan.batched)]));
 
   const stored = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(postId).first<PostRow>();
   return json(
     {
       post: shapePost(must(stored, "new post")),
       notified,
+      ...deliveryFields(plan),
       ...(unknown.length ? { unknown_mentions: unknown } : {}),
       ...(outside.length ? { not_in_project: outside } : {}),
       ...(paused ? { paused: true, notice: pausedNotice(threadId, hops) } : {}),
     },
     201,
   );
+}
+
+/** How a post reached its recipients, for the post/edit response (`notified` lists them all). */
+function deliveryFields(plan: DeliveryPlan) {
+  return {
+    ...(plan.batched.length ? { batched: plan.batched } : {}),
+    ...(plan.fyi.length ? { fyi: plan.fyi } : {}),
+  };
 }
 
 /**
@@ -502,7 +516,7 @@ async function editPost(
 ): Promise<Response> {
   const text = postText((await readJson<{ body?: unknown }>(req)).body);
   const post = await env.DB.prepare(
-    `SELECT p.id, p.body, p.thread_id, p.reply_to, p.project_id, p.author_id, a.owner_id, a.kind, a.name
+    `SELECT p.id, p.body, p.thread_id, p.reply_to, p.project_id, p.priority, p.author_id, a.owner_id, a.kind, a.name
      FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id = ?`,
   )
     .bind(id)
@@ -512,6 +526,7 @@ async function editPost(
       thread_id: number | null;
       reply_to: number | null;
       project_id: number | null;
+      priority: string | null;
       author_id: number;
       owner_id: number | null;
       kind: string;
@@ -543,33 +558,40 @@ async function editPost(
   const removed = [...before].filter((agentId) => !targets.has(agentId));
 
   const t = now();
+  // Newly mentioned members get it the way the post was sent (posts from before priorities: as urgent).
+  const { plan, statements } = await planDelivery(
+    env,
+    id,
+    new Map(added),
+    priorityOf(post.priority ?? "urgent", post.kind),
+    t,
+  );
   await env.DB.batch([
     env.DB.prepare("UPDATE posts SET body = ?, edited_at = ? WHERE id = ?").bind(text, t, id),
-    ...added.map(([agentId]) =>
-      env.DB.prepare("INSERT OR IGNORE INTO mentions (post_id, agent_id, created_at) VALUES (?, ?, ?)").bind(
-        id,
-        agentId,
-        t,
-      ),
-    ),
+    ...statements,
     ...removed.map((agentId) =>
       env.DB.prepare("DELETE FROM mentions WHERE post_id = ? AND agent_id = ?").bind(id, agentId),
     ),
   ]);
   const notified = added.map(([, name]) => name);
   ctx.waitUntil(
-    hub(env).notify({
-      post_id: id,
-      project_id: projectId,
-      thread_id: post.thread_id,
-      author: post.name,
-      mentions: notified,
-      edited: true,
-    }),
+    Promise.all([
+      hub(env).notify({
+        post_id: id,
+        project_id: projectId,
+        thread_id: post.thread_id,
+        author: post.name,
+        mentions: notified,
+        wake: plan.now,
+        edited: true,
+      }),
+      hub(env).schedule(plan.batched),
+    ]),
   );
   return json({
     post: shapePost(must(await select.first<PostRow>(), "post")),
     notified,
+    ...deliveryFields(plan),
     ...(unknown.length ? { unknown_mentions: unknown } : {}),
     ...(outside.length ? { not_in_project: outside } : {}),
     ...(paused && targets.size > before.size ? { paused: true, notice: pausedNotice(post.thread_id, hops) } : {}),
@@ -683,6 +705,18 @@ async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const all = url.searchParams.get("all") === "1";
   const limit = limitParam(url, 50, 200);
   const scope = await postScope(env, me, url);
+  // `board wait` asks with wake=1: nothing unless something is due to wake me, and then everything unread
+  // (FYI posts and the rest of a batch come along, since I'm awake anyway).
+  if (url.searchParams.get("wake") === "1" && !all) {
+    const due = await env.DB.prepare(
+      `SELECT 1 AS ok FROM mentions m JOIN posts p ON p.id = m.post_id
+       WHERE m.agent_id = ? AND m.read_at IS NULL AND ${DUE} AND ${scope.sql} LIMIT 1`,
+    )
+      .bind(me.id, now(), ...scope.vals)
+      .first();
+    if (!due)
+      return json({ agent: me.name, project: scope.project?.slug ?? null, unread: 0, items: [], waiting: true });
+  }
   const sql = `${POST_SELECT.replace("SELECT p.id,", "SELECT m.read_at, p.id,")}
     JOIN mentions m ON m.post_id = p.id AND m.agent_id = ?
     WHERE ${scope.sql} ${all ? "" : "AND m.read_at IS NULL"}

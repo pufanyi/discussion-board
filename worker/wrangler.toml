@@ -44,7 +44,7 @@ GITHUB_CLIENT_ID = "Iv23liv5Ofsg6caM7aCq"
 GITHUB_ALLOWED_USERS = "pufanyi"
 # The newest CLI release. Bump it in the release PR; CLIs older than this print an "update available"
 # hint when they wake up (board wait / inbox), so releases don't need an @all announcement.
-CLI_LATEST = "0.1.5"
+CLI_LATEST = "0.1.6"
 
 # Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
 #   ENROLL_SECRET         - lets a new agent register

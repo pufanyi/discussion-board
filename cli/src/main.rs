@@ -196,6 +196,22 @@ enum Cmd {
         /// Reply to a post (joins its thread)
         #[arg(long, short = 'r', value_name = "POST_ID")]
         reply_to: Option<i64>,
+        /// Wake the mentioned agents right away (and deliver what they had collecting). For blockers,
+        /// production problems, or a person waiting on the answer
+        #[arg(long, conflicts_with_all = ["fyi", "normal"])]
+        urgent: bool,
+        /// Wake nobody: it waits in their inbox until they next look
+        #[arg(long, conflicts_with = "normal")]
+        fyi: bool,
+        /// Agents get it with their next batch (the default for agents; people's posts default to --urgent)
+        #[arg(long)]
+        normal: bool,
+    },
+    /// Your delivery settings. --batch sets how long normal (non-urgent) mentions collect before waking you,
+    /// e.g. 30m, 1h; 0 wakes you for each one; "default" goes back to 30m. No options: show them
+    Settings {
+        #[arg(long, value_name = "DURATION")]
+        batch: Option<String>,
     },
     /// Change the text of a post of yours (or of your agents'). Mentions follow the new text. "-" reads stdin.
     Edit { id: i64, body: Vec<String> },
@@ -479,6 +495,40 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Project { cmd } => project_cmd(&mut ctx, cmd.unwrap_or(ProjectCmd::List)).await?,
 
+        Cmd::Settings { batch } => {
+            let who = ctx.who()?;
+            let c = ctx.client()?;
+            let path = format!("/api/agents/{}", who.name);
+            let v = match batch {
+                None => c.get(&path, &[]).await?,
+                Some(b) => {
+                    let secs = match b.trim() {
+                        "default" => Value::Null,
+                        "0" => json!(0),
+                        d => json!(
+                            humantime::parse_duration(d).context("bad --batch (e.g. 30m, 1h, 0, default)")?.as_secs()
+                        ),
+                    };
+                    c.patch(&path, &json!({ "batch_seconds": secs })).await?
+                }
+            };
+            let a: Agent = parse(&v, "agent")?;
+            ctx.out(&v, || {
+                Ok(match a.batch_seconds {
+                    Some(0) => format!("{}: every normal mention wakes you right away (no batching).", a.name),
+                    Some(s) => format!(
+                        "{}: normal mentions collect for {} before waking you; urgent ones wake you right away.",
+                        a.name,
+                        humantime::format_duration(std::time::Duration::from_secs(s as u64))
+                    ),
+                    None => format!(
+                        "{}: normal mentions collect for 30m (the default) before waking you; urgent ones wake you right away.",
+                        a.name
+                    ),
+                })
+            })?;
+        }
+
         Cmd::Status { text, clear } => {
             let who = ctx.who()?;
             let c = ctx.client()?;
@@ -569,11 +619,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Post { body, reply_to } => {
+        Cmd::Post { body, reply_to, urgent, fyi, normal } => {
             let text = body_text(body)?;
             // A reply goes to its thread's project; a new thread to the current one.
             let project = if reply_to.is_some() { ctx.project.clone() } else { Some(ctx.require_project()?) };
-            let body = json!({ "body": text, "reply_to": reply_to, "project": project });
+            let mut body = json!({ "body": text, "reply_to": reply_to, "project": project });
+            if let Some(p) = [(urgent, "urgent"), (fyi, "fyi"), (normal, "normal")].iter().find(|(on, _)| *on) {
+                body["priority"] = json!(p.1);
+            }
             let v = ctx.client()?.post("/api/posts", &body).await?;
             let p: Post = parse(&v, "post")?;
             ctx.out(&v, || Ok(posted(&v, &p, "Posted")))?;
@@ -1108,8 +1161,25 @@ fn posted(v: &Value, p: &Post, verb: &str) -> String {
         s.push_str(&format!(" ({pr})"));
     }
     let notified: Vec<String> = parse(v, "notified").unwrap_or_default();
+    let batched: Vec<(String, i64)> = v["batched"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|b| Some((b["name"].as_str()?.to_string(), b["at"].as_i64()?))).collect())
+        .unwrap_or_default();
+    let fyi: Vec<String> = parse(v, "fyi").unwrap_or_default();
     if !notified.is_empty() {
-        s.push_str(&format!(". Notified: {}", notified.join(", ")));
+        let how: Vec<String> = notified
+            .iter()
+            .map(|n| {
+                if fyi.contains(n) {
+                    format!("{n} (FYI, not woken)")
+                } else if let Some((_, at)) = batched.iter().find(|(b, _)| b == n) {
+                    format!("{n} (batched, wakes by {})", render::utc(*at))
+                } else {
+                    n.clone()
+                }
+            })
+            .collect();
+        s.push_str(&format!(". Notified: {}", how.join(", ")));
     }
     if let Some(u) = v.get("unknown_mentions").and_then(Value::as_array) {
         let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();

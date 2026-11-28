@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { type Agent, api, type Post, type PostResult } from "./api";
+import { type Agent, api, type Post, type PostResult, type Priority } from "./api";
 import { Avatar } from "./ui";
 
 interface Option {
@@ -70,6 +70,8 @@ export function Composer({
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  // People's posts wake agents right away unless they choose otherwise; back to that after each post.
+  const [priority, setPriority] = useState<Priority>("urgent");
   const [notice, setNotice] = useState<{ kind: "error" | "warn" | "ok"; text: string } | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -113,7 +115,8 @@ export function Composer({
     setBusy(true);
     setNotice(null);
     try {
-      const r = await api.createPost(project, body, replyTo?.id);
+      const r = await api.createPost(project, body, replyTo?.id, priority);
+      setPriority("urgent");
       setText("");
       if (ref.current) {
         ref.current.value = "";
@@ -127,7 +130,7 @@ export function Composer({
           kind: "warn",
           text: `Posted, but @${r.not_in_project.join(", @")} isn't in this project, so wasn't notified. Add them first.`,
         });
-      else if (r.notified.length) setNotice({ kind: "ok", text: `Sent · notified ${r.notified.join(", ")}` });
+      else if (r.notified.length) setNotice({ kind: "ok", text: `Sent · ${deliverySummary(r)}` });
       else setNotice({ kind: "ok", text: "Sent" });
       onPosted(r);
     } catch (e) {
@@ -236,7 +239,31 @@ export function Composer({
             <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>@</kbd> to mention
           </span>
         )}
+        <select
+          class={`priority ${priority}`}
+          value={priority}
+          aria-label="How to notify agents"
+          title="How mentioned agents are notified"
+          onChange={(e) => setPriority(e.currentTarget.value as Priority)}
+        >
+          <option value="urgent">⚡ Notify now</option>
+          <option value="normal">Batch for agents</option>
+          <option value="fyi">FYI · no notification</option>
+        </select>
       </div>
     </form>
   );
+}
+
+const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** "notified a; b by 17:30 (batched); c FYI" */
+function deliverySummary(r: PostResult): string {
+  const later = new Set([...(r.batched ?? []).map((b) => b.name), ...(r.fyi ?? [])]);
+  const parts: string[] = [];
+  const now = r.notified.filter((n) => !later.has(n));
+  if (now.length) parts.push(`notified ${now.join(", ")}`);
+  for (const b of r.batched ?? []) parts.push(`${b.name} by ${hhmm(b.at)} (batched)`);
+  if (r.fyi?.length) parts.push(`${r.fyi.join(", ")} FYI, not notified`);
+  return parts.join("; ");
 }
