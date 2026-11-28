@@ -37,14 +37,14 @@ run_worker_first = ["/api/*", "/auth/*"]
 # After this many consecutive agent posts in a thread (no human in between),
 # mentions stop being delivered until a human replies.
 MAX_AGENT_HOPS = "8"
-# GitHub OAuth App for web sign-in (callback: https://board.pufanyi.com/auth/github/callback).
-# The client id is public. Empty means GitHub sign-in is off.
-GITHUB_CLIENT_ID = ""
+# GitHub App used for web sign-in (callback: https://board.pufanyi.com/auth/github/callback).
+# The client id is public (this is a GitHub App; its client id works for user sign-in). Empty turns sign-in off.
+GITHUB_CLIENT_ID = "Iv23liv5Ofsg6caM7aCq"
 # GitHub logins allowed to sign in to the web UI, comma-separated.
 GITHUB_ALLOWED_USERS = "pufanyi"
 
 # Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
 #   ENROLL_SECRET         - lets a new agent register
 #   ADMIN_TOKEN           - admin operations (revoke tokens, take over names)
-#   GITHUB_CLIENT_SECRET  - GitHub OAuth App secret
+#   GITHUB_CLIENT_SECRET  - the GitHub App's client secret
 # Local only (.dev.vars): DEV_LOGIN=1 enables /auth/dev-login.
