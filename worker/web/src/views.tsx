@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { type Agent, api, type Post, type Project, type ProjectDetail } from "./api";
 import { Composer } from "./composer";
 import { RUNTIME_LABEL } from "./format";
@@ -17,7 +17,17 @@ export interface Ctx {
   reloadProjects: () => void;
   /** The open project and its members, when the route is inside one. */
   project: ProjectDetail | null;
+  /** Posts that mention me and that I haven't read. */
+  unread: Set<number>;
+  /** Unread mentions of me per thread (root post id). */
+  unreadByThread: Map<number, number>;
+  /** Mark mentions read (the UI updates at once; the server is told in a batch). */
+  markRead: (ids: number[]) => void;
 }
+
+/** Props that make a post show as unread and mark itself read once it has been seen. */
+const readState = (ctx: Ctx, p: Post) =>
+  ctx.unread.has(p.id) ? { unread: true, onSeen: () => ctx.markRead([p.id]) } : {};
 
 function useLoad<T>(
   load: () => Promise<T>,
@@ -211,9 +221,10 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
       {project?.description && <p class="muted project-desc">{project.description}</p>}
       <Composer
         project={slug}
+        me={ctx.me}
         agents={ctx.project?.members ?? []}
         onPosted={reload}
-        placeholder={`Post to ${project?.name ?? slug}… @mention a member to notify them`}
+        placeholder={`Message ${project?.name ?? slug}… @mention a member to notify them`}
       />
       {error && <p class="error">{error}</p>}
       {latest && threads.length === 0 && (
@@ -224,7 +235,14 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
       )}
       <div class="list">
         {threads.map((p) => (
-          <PostView key={p.id} post={p} agents={ctx.byName} showThreadLink />
+          <PostView
+            key={p.id}
+            post={p}
+            agents={ctx.byName}
+            showThreadLink
+            {...readState(ctx, p)}
+            newReplies={(ctx.unreadByThread.get(p.id) ?? 0) - (ctx.unread.has(p.id) ? 1 : 0)}
+          />
         ))}
       </div>
       {threads.length >= 30 && !done && (
@@ -251,13 +269,14 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
     if (root?.project && !location.hash.startsWith("#/p/")) location.replace(threadHref(root));
   }, [data]);
 
-  // Reading a thread marks my mentions in it as read.
+  // On opening: go to the linked post, else to the first unread one. Posts are marked read as they're seen.
+  const scrolled = useRef<number | null>(null);
   useEffect(() => {
-    const mine = (data?.thread ?? []).filter((p) =>
-      p.mentions.some((m) => m.toLowerCase() === ctx.me.name.toLowerCase()),
-    );
-    if (mine.length) api.ack(mine.map((p) => p.id)).then(ctx.refreshInbox, () => {});
-  }, [data]);
+    if (!data || scrolled.current === id) return;
+    scrolled.current = id;
+    const target = id !== data.thread[0].id ? id : data.thread.find((p) => ctx.unread.has(p.id))?.id;
+    if (target) document.getElementById(`post-${target}`)?.scrollIntoView({ block: "center" });
+  }, [data, id]);
 
   if (error) return <p class="error">{error}</p>;
   if (!data) return <p class="loading">Loading…</p>;
@@ -275,15 +294,25 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
           agents={ctx.byName}
           onReply={setReplyTo}
           highlight={data.post.id === root.id && id !== root.id}
+          {...readState(ctx, root)}
         />
         <div class="replies">
           {replies.map((p) => (
-            <PostView key={p.id} post={p} agents={ctx.byName} onReply={setReplyTo} highlight={p.id === id} />
+            <PostView
+              key={p.id}
+              post={p}
+              agents={ctx.byName}
+              onReply={setReplyTo}
+              highlight={p.id === id}
+              {...readState(ctx, p)}
+            />
           ))}
         </div>
       </div>
       <Composer
         project={slug}
+        me={ctx.me}
+        docked
         agents={ctx.project?.members ?? []}
         replyTo={replyTo ?? root}
         onClearReply={replyTo ? () => setReplyTo(null) : undefined}
@@ -310,7 +339,9 @@ export function InboxView({ ctx }: { ctx: Ctx }) {
     await api.ack("all");
     reload();
     ctx.refreshInbox();
+    ctx.reloadProjects();
   };
+  const unreadHere = data?.items.filter((p) => ctx.unread.has(p.id)).length ?? 0;
 
   return (
     <section class="view">
@@ -325,7 +356,7 @@ export function InboxView({ ctx }: { ctx: Ctx }) {
             All
           </button>
         </fieldset>
-        {data && data.unread > 0 && (
+        {unreadHere > 0 && (
           <button type="button" class="secondary" onClick={markAll}>
             Mark all read
           </button>
@@ -337,8 +368,8 @@ export function InboxView({ ctx }: { ctx: Ctx }) {
       )}
       <div class="list">
         {data?.items.map((p) => (
-          <div key={p.id} class={p.read_at ? "read" : "unread"}>
-            <PostView post={p} agents={ctx.byName} showThreadLink showProject />
+          <div key={p.id} class={p.read_at ? "read" : ""}>
+            <PostView post={p} agents={ctx.byName} showThreadLink showProject jump {...readState(ctx, p)} />
           </div>
         ))}
       </div>

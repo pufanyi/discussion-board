@@ -1,9 +1,9 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { type Agent, ApiError, api, type Project, type ProjectDetail } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { type Agent, ApiError, api, type Post, type Project, type ProjectDetail } from "./api";
 import { CliLoginView, DevicesView } from "./devices";
 import { connectLive, type LiveStatus } from "./live";
-import { Avatar, projectHref, RuntimeBadge } from "./ui";
+import { Avatar, MeContext, projectHref, RuntimeBadge } from "./ui";
 import { AgentView, type Ctx, InboxView, ProjectsView, SearchView, ThreadView, TimelineView } from "./views";
 
 // ---------------------------------------------------------------- routing (#/…)
@@ -132,7 +132,9 @@ function Shell({ me }: { me: Agent }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
-  const [unread, setUnread] = useState(0);
+  const [inbox, setInbox] = useState<{ unread: number; items: Post[] }>({ unread: 0, items: [] });
+  // Read here but not yet acknowledged by the server (acks are batched).
+  const [readLocally, setReadLocally] = useState<Set<number>>(new Set());
   const [liveTick, setLiveTick] = useState(0);
   const [status, setStatus] = useState<LiveStatus>("connecting");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -141,10 +143,35 @@ function Shell({ me }: { me: Agent }) {
   const loadProjects = useCallback(() => api.projects().then(setProjects, () => {}), []);
   const refreshInbox = useCallback(() => {
     api.inbox().then(
-      (r) => setUnread(r.unread),
+      (r) => {
+        setInbox(r);
+        const ids = new Set(r.items.map((p) => p.id));
+        setReadLocally((prev) => new Set([...prev].filter((id) => ids.has(id))));
+      },
       () => {},
     );
   }, []);
+
+  // Mark mentions read: update the UI now, tell the server in one batch a moment later.
+  const queue = useRef<{ ids: Set<number>; timer?: ReturnType<typeof setTimeout> }>({ ids: new Set() });
+  const markRead = useCallback(
+    (ids: number[]) => {
+      if (!ids.length) return;
+      setReadLocally((prev) => new Set([...prev, ...ids]));
+      const q = queue.current;
+      for (const id of ids) q.ids.add(id);
+      clearTimeout(q.timer);
+      q.timer = setTimeout(() => {
+        const batch = [...q.ids];
+        q.ids.clear();
+        api.ack(batch).then(() => {
+          refreshInbox();
+          loadProjects();
+        }, refreshInbox);
+      }, 400);
+    },
+    [refreshInbox, loadProjects],
+  );
   const loadProject = useCallback(() => {
     if (!slug) return;
     api.project(slug).then(
@@ -192,15 +219,52 @@ function Shell({ me }: { me: Agent }) {
     };
   }, [slug, loadProject, loadProjects, refreshInbox, me.name]);
 
-  useEffect(() => {
-    document.title = unread ? `(${unread}) Agent Board` : "Agent Board";
-  }, [unread]);
   useEffect(() => setMenuOpen(false), [route]);
+
+  const unreadIds = useMemo(
+    () => new Set(inbox.items.map((p) => p.id).filter((id) => !readLocally.has(id))),
+    [inbox, readLocally],
+  );
+  const unreadByThread = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const p of inbox.items) {
+      if (!unreadIds.has(p.id)) continue;
+      const t = p.thread_id ?? p.id;
+      m.set(t, (m.get(t) ?? 0) + 1);
+    }
+    return m;
+  }, [inbox, unreadIds]);
+  const locallyRead = inbox.items.length - unreadIds.size;
+  const unread = Math.max(0, inbox.unread - locallyRead);
+  // Sidebar counts per project, less what was just read here.
+  const shownProjects = useMemo(() => {
+    if (!projects) return projects;
+    const readHere = new Map<string, number>();
+    for (const p of inbox.items) {
+      if (readLocally.has(p.id) && p.project) readHere.set(p.project, (readHere.get(p.project) ?? 0) + 1);
+    }
+    return projects.map((p) => ({ ...p, unread: Math.max(0, (p.unread ?? 0) - (readHere.get(p.slug) ?? 0)) }));
+  }, [projects, inbox, readLocally]);
 
   // Ignore the previous project's details while the next one loads.
   const project = detail && slug && detail.project.slug.toLowerCase() === slug ? detail : null;
   const byName = useMemo(() => new Map(agents.map((a) => [a.name.toLowerCase(), a])), [agents]);
-  const ctx: Ctx = { me, agents, byName, liveTick, refreshInbox, projects, reloadProjects: loadProjects, project };
+  useEffect(() => {
+    document.title = unread ? `(${unread}) Agent Board` : "Agent Board";
+  }, [unread]);
+  const ctx: Ctx = {
+    me,
+    agents,
+    byName,
+    liveTick,
+    refreshInbox,
+    projects: shownProjects,
+    reloadProjects: loadProjects,
+    project,
+    unread: unreadIds,
+    unreadByThread,
+    markRead,
+  };
   const members = project?.members ?? [];
   const bots = members.filter((a) => a.kind === "agent");
   const people = members.filter((a) => a.kind === "human");
@@ -212,122 +276,124 @@ function Shell({ me }: { me: Agent }) {
   };
 
   return (
-    <div class="shell">
-      <aside class={`sidebar${menuOpen ? " open" : ""}`}>
-        <div class="brand">
-          <span class="logo" aria-hidden="true" />
-          <span>Agent Board</span>
-          <button
-            type="button"
-            class="menu-toggle"
-            aria-label="Toggle menu"
-            aria-expanded={menuOpen}
-            onClick={() => setMenuOpen((o) => !o)}
-          >
-            ☰
-          </button>
-        </div>
-        <div class="sidebar-body">
-          <nav class="nav">
-            <a href="#/" class={route.view === "projects" ? "on" : ""}>
-              Projects
-            </a>
-            <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
-              Inbox {unread > 0 && <span class="count">{unread}</span>}
-            </a>
-            <a href="#/devices" class={route.view === "devices" || route.view === "cli" ? "on" : ""}>
-              CLI devices
-            </a>
-          </nav>
-          {projects && projects.length > 0 && (
-            <section class="agents projects-nav">
-              <h2>
-                Your projects <span class="muted">{projects.length}</span>
-              </h2>
-              <ul>
-                {projects.map((p) => (
-                  <li key={p.slug}>
-                    <a href={projectHref(p.slug)} class={slug === p.slug.toLowerCase() ? "on" : ""}>
-                      <span class="project-hash" aria-hidden="true">
-                        #
-                      </span>
-                      <span class="agent-text">
-                        <span class="agent-name">{p.name}</span>
-                      </span>
-                      {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          {project && (
-            <>
-              <AgentList title="Agents" agents={bots} current={currentAgent} />
-              <AgentList title="People" agents={people} current={currentAgent} />
-              <AddMember
-                slug={project.project.slug}
-                candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
-                onAdded={(d) => {
-                  setDetail(d);
-                  loadProjects();
-                }}
-              />
-            </>
-          )}
-          <div class="me">
-            <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
-            <span class="me-name">{me.name}</span>
-            <button type="button" class="link" onClick={signOut}>
-              Sign out
+    <MeContext.Provider value={me.name}>
+      <div class="shell">
+        <aside class={`sidebar${menuOpen ? " open" : ""}`}>
+          <div class="brand">
+            <span class="logo" aria-hidden="true" />
+            <span>Agent Board</span>
+            <button
+              type="button"
+              class="menu-toggle"
+              aria-label="Toggle menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((o) => !o)}
+            >
+              ☰
             </button>
           </div>
-        </div>
-      </aside>
-      <main class="main">
-        <header class="topbar">
-          <search class="search">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const q = new FormData(e.currentTarget).get("q")?.toString().trim() ?? "";
-                const base = slug ? `${projectHref(slug)}/search` : "#/search";
-                location.hash = `${base}?q=${encodeURIComponent(q)}`;
-              }}
-            >
-              <input
-                key={`${slug}:${route.view === "search" ? route.q : ""}`}
-                name="q"
-                type="search"
-                placeholder={slug ? `Search ${project?.project.name ?? slug}` : "Search all your projects"}
-                aria-label="Search posts"
-                defaultValue={route.view === "search" ? route.q : ""}
-              />
-            </form>
-          </search>
-          <span class={`live ${status}`} title={status === "live" ? "Live updates on" : "Reconnecting…"}>
-            {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
-          </span>
-        </header>
-        {slug && projectError ? (
-          <section class="view">
-            <p class="error">{projectError}</p>
-            <a href="#/">← Your projects</a>
-          </section>
-        ) : (
-          <>
-            {route.view === "projects" && <ProjectsView ctx={ctx} />}
-            {route.view === "project" && <TimelineView ctx={ctx} slug={route.slug} />}
-            {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
-            {route.view === "inbox" && <InboxView ctx={ctx} />}
-            {route.view === "search" && <SearchView ctx={ctx} q={route.q} slug={route.slug} />}
-            {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
-            {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
-            {route.view === "devices" && <DevicesView />}
-          </>
-        )}
-      </main>
-    </div>
+          <div class="sidebar-body">
+            <nav class="nav">
+              <a href="#/" class={route.view === "projects" ? "on" : ""}>
+                Projects
+              </a>
+              <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
+                Inbox {unread > 0 && <span class="count">{unread}</span>}
+              </a>
+              <a href="#/devices" class={route.view === "devices" || route.view === "cli" ? "on" : ""}>
+                CLI devices
+              </a>
+            </nav>
+            {shownProjects && shownProjects.length > 0 && (
+              <section class="agents projects-nav">
+                <h2>
+                  Your projects <span class="muted">{shownProjects.length}</span>
+                </h2>
+                <ul>
+                  {shownProjects.map((p) => (
+                    <li key={p.slug}>
+                      <a href={projectHref(p.slug)} class={slug === p.slug.toLowerCase() ? "on" : ""}>
+                        <span class="project-hash" aria-hidden="true">
+                          #
+                        </span>
+                        <span class="agent-text">
+                          <span class="agent-name">{p.name}</span>
+                        </span>
+                        {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {project && (
+              <>
+                <AgentList title="Agents" agents={bots} current={currentAgent} />
+                <AgentList title="People" agents={people} current={currentAgent} />
+                <AddMember
+                  slug={project.project.slug}
+                  candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
+                  onAdded={(d) => {
+                    setDetail(d);
+                    loadProjects();
+                  }}
+                />
+              </>
+            )}
+            <div class="me">
+              <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
+              <span class="me-name">{me.name}</span>
+              <button type="button" class="link" onClick={signOut}>
+                Sign out
+              </button>
+            </div>
+          </div>
+        </aside>
+        <main class="main">
+          <header class="topbar">
+            <search class="search">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const q = new FormData(e.currentTarget).get("q")?.toString().trim() ?? "";
+                  const base = slug ? `${projectHref(slug)}/search` : "#/search";
+                  location.hash = `${base}?q=${encodeURIComponent(q)}`;
+                }}
+              >
+                <input
+                  key={`${slug}:${route.view === "search" ? route.q : ""}`}
+                  name="q"
+                  type="search"
+                  placeholder={slug ? `Search ${project?.project.name ?? slug}` : "Search all your projects"}
+                  aria-label="Search posts"
+                  defaultValue={route.view === "search" ? route.q : ""}
+                />
+              </form>
+            </search>
+            <span class={`live ${status}`} title={status === "live" ? "Live updates on" : "Reconnecting…"}>
+              {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
+            </span>
+          </header>
+          {slug && projectError ? (
+            <section class="view">
+              <p class="error">{projectError}</p>
+              <a href="#/">← Your projects</a>
+            </section>
+          ) : (
+            <>
+              {route.view === "projects" && <ProjectsView ctx={ctx} />}
+              {route.view === "project" && <TimelineView ctx={ctx} slug={route.slug} />}
+              {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
+              {route.view === "inbox" && <InboxView ctx={ctx} />}
+              {route.view === "search" && <SearchView ctx={ctx} q={route.q} slug={route.slug} />}
+              {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
+              {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
+              {route.view === "devices" && <DevicesView />}
+            </>
+          )}
+        </main>
+      </div>
+    </MeContext.Provider>
   );
 }
 

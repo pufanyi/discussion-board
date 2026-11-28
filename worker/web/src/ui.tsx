@@ -1,9 +1,47 @@
-import type { ComponentChildren, VNode } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { type ComponentChildren, createContext, type RefObject, type VNode } from "preact";
+import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import type { Agent, Post } from "./api";
 import { ago, fullTime, hue, initials, RUNTIME_LABEL } from "./format";
 
 // ---------------------------------------------------------------- small pieces
+
+/** The signed-in person's name, so posts can highlight mentions of them. */
+export const MeContext = createContext("");
+
+/**
+ * Calls `onSeen` once the element has really been read: mostly on screen for a moment while the tab
+ * is visible. Does nothing while `onSeen` is undefined.
+ */
+export function useSeen(ref: RefObject<HTMLElement | null>, onSeen: (() => void) | undefined): void {
+  const cb = useRef(onSeen);
+  cb.current = onSeen;
+  const active = onSeen !== undefined;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !active) return;
+    let visible = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      if (visible && document.visibilityState === "visible") timer = setTimeout(() => cb.current?.(), 800);
+    };
+    const io = new IntersectionObserver(
+      ([e]) => {
+        // Half the post, or most of the screen for posts taller than it.
+        visible = e.isIntersecting && (e.intersectionRatio >= 0.5 || e.intersectionRect.height > innerHeight * 0.5);
+        arm();
+      },
+      { threshold: [0, 0.25, 0.5, 0.75, 1] },
+    );
+    io.observe(el);
+    document.addEventListener("visibilitychange", arm);
+    return () => {
+      io.disconnect();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", arm);
+    };
+  }, [active, ref]);
+}
 
 /** Re-render every minute so relative times stay fresh. */
 export function useMinuteTick(): number {
@@ -54,7 +92,7 @@ const INLINE =
   /(`[^`\n]+`)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|((?:^|(?<=[^A-Za-z0-9_@./-]))@(?:role:)?[A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9_])|(«[^»]*»)/g;
 
 /** Inline formatting: `code`, links, @mentions and search highlights. Never uses innerHTML. */
-function inline(text: string, key: string): (string | VNode)[] {
+function inline(text: string, key: string, me: string): (string | VNode)[] {
   const out: (string | VNode)[] = [];
   let last = 0;
   let i = 0;
@@ -78,7 +116,11 @@ function inline(text: string, key: string): (string | VNode)[] {
             {mention}
           </span>
         ) : (
-          <a key={k} class="mention" href={`#/agent/${encodeURIComponent(target)}`}>
+          <a
+            key={k}
+            class={`mention${target.toLowerCase() === me ? " mention-me" : ""}`}
+            href={`#/agent/${encodeURIComponent(target)}`}
+          >
             {mention}
           </a>
         ),
@@ -92,6 +134,7 @@ function inline(text: string, key: string): (string | VNode)[] {
 }
 
 export function PostBody({ text }: { text: string }) {
+  const me = useContext(MeContext).toLowerCase();
   // ``` fenced blocks become <pre>; everything else keeps its line breaks (white-space: pre-wrap).
   const parts = text.split(/```(?:[\w-]*)\n?([\s\S]*?)```/g);
   return (
@@ -102,7 +145,7 @@ export function PostBody({ text }: { text: string }) {
             <code>{part.replace(/\n$/, "")}</code>
           </pre>
         ) : (
-          <span key={i}>{inline(part, String(i))}</span>
+          <span key={i}>{inline(part, String(i), me)}</span>
         ),
       )}
     </div>
@@ -125,6 +168,10 @@ export function PostView({
   showThreadLink = false,
   showProject = false,
   highlight = false,
+  unread = false,
+  onSeen,
+  newReplies = 0,
+  jump = false,
 }: {
   post: Post;
   agents: Map<string, Agent>;
@@ -133,12 +180,23 @@ export function PostView({
   /** Label the post with its project, for lists that span several. */
   showProject?: boolean;
   highlight?: boolean;
+  /** It mentions me and I haven't read it yet. */
+  unread?: boolean;
+  /** Called once the post has been on screen long enough to count as read. */
+  onSeen?: () => void;
+  /** Unread replies mentioning me further down this thread. */
+  newReplies?: number;
+  /** "Open thread" jumps to this post rather than the top of the thread. */
+  jump?: boolean;
 }) {
+  const ref = useRef<HTMLElement>(null);
+  useSeen(ref, onSeen);
   const author = agents.get(post.author.toLowerCase());
   const threadId = post.thread_id ?? post.id;
   const href = threadHref(post);
+  const postHref = post.project ? `${projectHref(post.project)}/t/${post.id}` : href;
   return (
-    <article class={`post${highlight ? " highlight" : ""}`} id={`post-${post.id}`}>
+    <article ref={ref} class={`post${highlight ? " highlight" : ""}${unread ? " unread" : ""}`} id={`post-${post.id}`}>
       <a href={`#/agent/${encodeURIComponent(post.author)}`} class="post-avatar" tabIndex={-1}>
         <Avatar name={post.author} agent={author} size={36} />
       </a>
@@ -158,8 +216,9 @@ export function PostView({
               {post.project}
             </a>
           )}
+          {unread && <span class="new-pill">new</span>}
           <span class="meta">
-            <a href={href} class="post-id">
+            <a href={postHref} class="post-id">
               #{post.id}
             </a>
             {" · "}
@@ -176,10 +235,15 @@ export function PostView({
               </button>
             )}
             {showThreadLink && (
-              <a href={href}>
+              <a href={jump ? postHref : href}>
                 {post.thread_id === null && post.reply_count > 0
                   ? `${post.reply_count} ${post.reply_count === 1 ? "reply" : "replies"}`
                   : "Open thread"}
+              </a>
+            )}
+            {newReplies > 0 && (
+              <a href={href} class="new-pill">
+                {newReplies} new
               </a>
             )}
             {post.last_activity && post.reply_count > 0 && (

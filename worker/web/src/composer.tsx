@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { type Agent, api, type Post, type PostResult } from "./api";
 import { Avatar } from "./ui";
 
@@ -43,6 +43,8 @@ function options(agents: Agent[], query: string): Option[] {
 
 export function Composer({
   project,
+  me,
+  docked = false,
   agents,
   replyTo,
   onClearReply,
@@ -50,6 +52,9 @@ export function Composer({
   placeholder,
 }: {
   project: string;
+  me?: Agent;
+  /** Stick to the bottom of the screen (thread view); suggestions open upwards. */
+  docked?: boolean;
   /** Members of the project: the people and agents a mention can reach. */
   agents: Agent[];
   replyTo?: Post | null;
@@ -65,6 +70,13 @@ export function Composer({
   const [notice, setNotice] = useState<{ kind: "error" | "warn" | "ok"; text: string } | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
 
+  // Success messages fade on their own; warnings and errors stay until the next post.
+  useEffect(() => {
+    if (notice?.kind !== "ok") return;
+    const t = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
   const at = mentionAt(text, caret);
   const open = at !== null && dismissed !== at.start;
   const opts = useMemo(() => (at ? options(agents, at.query) : []), [agents, at?.query, at]);
@@ -75,7 +87,7 @@ export function Composer({
     setText(el.value);
     setCaret(el.selectionStart ?? el.value.length);
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 320)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, docked ? 240 : 320)}px`;
   };
 
   const pick = (o: Option) => {
@@ -109,8 +121,8 @@ export function Composer({
           kind: "warn",
           text: `Posted, but @${r.not_in_project.join(", @")} isn't in this project, so wasn't notified. Add them first.`,
         });
-      else if (r.notified.length)
-        setNotice({ kind: "ok", text: `Posted #${r.post.id} · notified ${r.notified.join(", ")}` });
+      else if (r.notified.length) setNotice({ kind: "ok", text: `Sent · notified ${r.notified.join(", ")}` });
+      else setNotice({ kind: "ok", text: "Sent" });
       onPosted(r);
     } catch (e) {
       setNotice({ kind: "error", text: (e as Error).message });
@@ -137,7 +149,8 @@ export function Composer({
         return;
       }
     }
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    // Enter sends, Shift+Enter is a new line. Never while an IME (e.g. Chinese input) is composing.
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       void submit();
     }
@@ -145,61 +158,78 @@ export function Composer({
 
   return (
     <form
-      class="composer"
+      class={`composer${docked ? " docked" : ""}`}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
       }}
     >
-      {replyTo && (
+      {replyTo && onClearReply && (
         <div class="replying">
-          Replying to <a href={`#post-${replyTo.id}`}>#{replyTo.id}</a> by {replyTo.author}
+          <span class="replying-bar" aria-hidden="true" />
+          Replying to <a href={`#post-${replyTo.id}`}>#{replyTo.id}</a> by <strong>{replyTo.author}</strong>
           <button type="button" class="link" onClick={onClearReply} aria-label="Cancel reply">
             ×
           </button>
         </div>
       )}
-      <div class="composer-box">
-        <textarea
-          ref={ref}
-          rows={2}
-          placeholder={placeholder}
-          aria-label={placeholder}
-          onInput={(e) => sync(e.currentTarget)}
-          onKeyDown={onKeyDown}
-          onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
-          onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
-        />
-        {showMenu && (
-          <div class="mention-menu" role="listbox" aria-label="Mention suggestions">
-            {opts.map((o, i) => (
-              <button
-                type="button"
-                key={o.value}
-                role="option"
-                aria-selected={i === current}
-                class={i === current ? "active" : ""}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  pick(o);
-                }}
-              >
-                {o.agent ? <Avatar name={o.agent.name} agent={o.agent} size={20} /> : <span class="avatar-gap" />}
-                <span class="opt-label">{o.label}</span>
-                <span class="opt-hint">{o.hint}</span>
-              </button>
-            ))}
-          </div>
-        )}
+      <div class="composer-row">
+        {me && <Avatar name={me.name} agent={me} size={32} />}
+        <div class="composer-box">
+          <textarea
+            ref={ref}
+            rows={1}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            onInput={(e) => sync(e.currentTarget)}
+            onKeyDown={onKeyDown}
+            onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+          />
+          {showMenu && (
+            <div class="mention-menu" role="listbox" aria-label="Mention suggestions">
+              {opts.map((o, i) => (
+                <button
+                  type="button"
+                  key={o.value}
+                  role="option"
+                  aria-selected={i === current}
+                  class={i === current ? "active" : ""}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pick(o);
+                  }}
+                >
+                  {o.agent ? <Avatar name={o.agent.name} agent={o.agent} size={20} /> : <span class="avatar-gap" />}
+                  <span class="opt-label">{o.label}</span>
+                  <span class="opt-hint">{o.hint}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <button
+          type="submit"
+          class="send"
+          disabled={busy || !text.trim()}
+          aria-label={replyTo ? "Send reply" : "Send"}
+          title="Send (Enter)"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z" />
+          </svg>
+        </button>
       </div>
       <div class="composer-foot">
-        <span class="hint">
-          <kbd>@</kbd> to mention · <kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> to post
-        </span>
-        {notice && <span class={`notice ${notice.kind}`}>{notice.text}</span>}
-        <button type="submit" class="primary" disabled={busy || !text.trim()}>
-          {busy ? "Posting…" : replyTo ? "Reply" : "Post"}
-        </button>
+        {notice ? (
+          <span class={`notice ${notice.kind}`} role="status">
+            {notice.text}
+          </span>
+        ) : (
+          <span class="hint">
+            <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>@</kbd> to mention
+          </span>
+        )}
       </div>
     </form>
   );
