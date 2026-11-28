@@ -6,6 +6,8 @@ export interface LiveEvent {
   project_id?: number;
   thread_id?: number | null;
   from?: string;
+  /** "mention": who it's for. */
+  to?: string;
   mentions?: string[];
   /** "read": the posts `from` just read. */
   post_ids?: number[];

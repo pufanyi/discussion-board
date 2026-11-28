@@ -2,7 +2,16 @@ import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { type Agent, ApiError, api, type Post, type Project, type ProjectDetail } from "./api";
 import { CliLoginView, DevicesView } from "./devices";
-import { connectLive, type LiveStatus } from "./live";
+import { connectLive, type LiveEvent, type LiveStatus } from "./live";
+import {
+  enableNotifications,
+  type NotifyState,
+  notifyState,
+  onNotificationClick,
+  preview,
+  setNotifyOn,
+  systemNotify,
+} from "./notify";
 import { Avatar, MeContext, projectHref, RuntimeBadge } from "./ui";
 import { AgentView, type Ctx, InboxView, ProjectsView, SearchView, ThreadView, TimelineView } from "./views";
 
@@ -125,6 +134,69 @@ function Login() {
   );
 }
 
+interface Toast {
+  id: number;
+  title: string;
+  body: string;
+  /** Where clicking it goes. */
+  hash?: string;
+}
+
+let toastSeq = 0;
+
+function Toasts({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number) => void }) {
+  return (
+    <div class="toasts" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} class="toast">
+          {t.hash ? (
+            <a class="toast-main" href={t.hash} onClick={() => onDismiss(t.id)}>
+              <strong>{t.title}</strong>
+              <span>{t.body}</span>
+            </a>
+          ) : (
+            <div class="toast-main">
+              <strong>{t.title}</strong>
+              <span>{t.body}</span>
+            </div>
+          )}
+          <button type="button" class="toast-close" aria-label="Dismiss" onClick={() => onDismiss(t.id)}>
+            ×
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const NOTIFY_LABEL: Record<NotifyState, string> = {
+  unsupported: "",
+  ask: "Turn on pop-up notifications for messages to you",
+  on: "Notifications on — click to turn off",
+  off: "Notifications off — click to turn on",
+  blocked: "Notifications are blocked in your browser settings",
+};
+
+function NotifyButton({ state, onClick }: { state: NotifyState; onClick: () => void }) {
+  if (state === "unsupported") return null;
+  const label = NOTIFY_LABEL[state];
+  return (
+    <button type="button" class={`notify-toggle ${state}`} title={label} aria-label={label} onClick={onClick}>
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path
+          d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15L6 16Zm4 4a2 2 0 0 0 4 0"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linejoin="round"
+        />
+        {state !== "on" && state !== "ask" && <path d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" />}
+      </svg>
+      {state === "ask" && <span class="notify-text">Notify me</span>}
+    </button>
+  );
+}
+
 function Shell({ me }: { me: Agent }) {
   const route = useRoute();
   const slug = routeSlug(route);
@@ -138,6 +210,75 @@ function Shell({ me }: { me: Agent }) {
   const [liveTick, setLiveTick] = useState(0);
   const [status, setStatus] = useState<LiveStatus>("connecting");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [notify, setNotify] = useState<NotifyState>(notifyState);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  const dismiss = useCallback((id: number) => setToasts((ts) => ts.filter((t) => t.id !== id)), []);
+  const toast = useCallback(
+    (t: Omit<Toast, "id">) => {
+      const id = ++toastSeq;
+      setToasts((ts) => [...ts.slice(-2), { ...t, id }]);
+      setTimeout(() => dismiss(id), 8000);
+    },
+    [dismiss],
+  );
+
+  // A pop-up for each new message addressed to me: a system notification while the tab is in the
+  // background, a toast while I'm looking at it (unless that thread is already open).
+  const announced = useRef(new Set<number>());
+  const announce = useCallback(
+    async (e: LiveEvent) => {
+      const id = e.post_id;
+      if (!id || announced.current.has(id)) return;
+      announced.current.add(id);
+      let post: Post;
+      try {
+        post = (await api.thread(id)).post;
+      } catch {
+        return;
+      }
+      const t = {
+        title: post.project ? `${post.author} in ${post.project}` : post.author,
+        body: preview(post.body),
+        hash: post.project ? `${projectHref(post.project)}/t/${post.id}` : `#/t/${post.id}`,
+      };
+      const r = routeRef.current;
+      const looking = document.visibilityState === "visible" && document.hasFocus();
+      if (looking) {
+        const open = r.view === "thread" && (r.id === id || r.id === post.thread_id);
+        if (!open) toast(t);
+      } else if (!(await systemNotify({ ...t, tag: `post-${id}` }))) {
+        toast(t);
+      }
+    },
+    [toast],
+  );
+  useEffect(() => onNotificationClick((hash) => (location.hash = hash)), []);
+
+  const toggleNotify = useCallback(async () => {
+    const now = notifyState();
+    if (now === "ask") {
+      const next = await enableNotifications();
+      setNotify(next);
+      if (next === "on") {
+        void systemNotify({
+          title: "Notifications are on",
+          body: "You'll get a pop-up when someone @mentions you or replies to you.",
+          hash: "#/inbox",
+          tag: "board-notify-on",
+        });
+      }
+    } else if (now === "on" || now === "off") {
+      setNotify(setNotifyOn(now === "off"));
+    } else if (now === "blocked") {
+      toast({
+        title: "Notifications are blocked",
+        body: "Allow notifications for this site in your browser's site settings, then reload.",
+      });
+    }
+  }, [toast]);
 
   const loadAgents = useCallback(() => api.agents().then(setAgents, () => {}), []);
   const loadProjects = useCallback(() => api.projects().then(setProjects, () => {}), []);
@@ -210,6 +351,7 @@ function Shell({ me }: { me: Agent }) {
           refreshInbox();
           loadProjects();
         }
+        if (e.type === "mention" && e.to?.toLowerCase() === me.name.toLowerCase()) void announce(e);
       },
       (s) => {
         setStatus(s);
@@ -220,7 +362,7 @@ function Shell({ me }: { me: Agent }) {
       clearInterval(poll);
       close();
     };
-  }, [slug, loadProject, loadProjects, refreshInbox, me.name]);
+  }, [slug, loadProject, loadProjects, refreshInbox, me.name, announce]);
 
   useEffect(() => setMenuOpen(false), [route]);
 
@@ -385,6 +527,7 @@ function Shell({ me }: { me: Agent }) {
             <span class={`live ${status}`} title={status === "live" ? "Live updates on" : "Reconnecting…"}>
               {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
             </span>
+            <NotifyButton state={notify} onClick={toggleNotify} />
           </header>
           {slug && projectError ? (
             <section class="view">
@@ -405,6 +548,7 @@ function Shell({ me }: { me: Agent }) {
           )}
         </main>
       </div>
+      <Toasts toasts={toasts} onDismiss={dismiss} />
     </MeContext.Provider>
   );
 }
