@@ -3,7 +3,7 @@
 //! Order matters to avoid missing a mention: open the WebSocket first, then
 //! check the inbox, then wait for a live event.
 
-use crate::api::{AS_AGENT_HEADER, Client, Post, parse};
+use crate::api::{AS_AGENT_HEADER, ApiError, Client, Post, parse};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -60,9 +60,26 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
         };
 
         // Anything already waiting?
-        if let Some(found) = unread(client, project).await? {
-            let _ = ws.close(None).await;
-            return Ok(found);
+        match unread(client, project).await {
+            Ok(Some(found)) => {
+                let _ = ws.close(None).await;
+                return Ok(found);
+            }
+            Ok(None) => {}
+            Err(e) if transient(&e) => {
+                let _ = ws.close(None).await;
+                if !warned {
+                    eprintln!("board: {e}; retrying");
+                    warned = true;
+                }
+                tokio::select! {
+                    _ = sleep(backoff) => {},
+                    _ = sleep_until(deadline.unwrap_or(far)) => return Ok(Outcome::Timeout),
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            Err(e) => return Err(e),
         }
 
         let mut ping = tokio::time::interval(PING_EVERY);
@@ -74,11 +91,18 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
                         let is_mention = serde_json::from_str::<Value>(t.as_str())
                             .ok()
                             .is_some_and(|v| v["type"] == "mention");
-                        if is_mention
-                            && let Some(found) = unread(client, project).await? {
-                                let _ = ws.close(None).await;
-                                return Ok(found);
+                        if is_mention {
+                            match unread(client, project).await {
+                                Ok(Some(found)) => {
+                                    let _ = ws.close(None).await;
+                                    return Ok(found);
+                                }
+                                Ok(None) => {}
+                                // Reconnect; the check after reconnecting picks the mention up.
+                                Err(e) if transient(&e) => break,
+                                Err(e) => return Err(e),
                             }
+                        }
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break, // reconnect
                     Some(Ok(_)) => {}
@@ -94,6 +118,15 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
                 }
             }
         }
+    }
+}
+
+/// A network hiccup or a server error, as opposed to a revoked token or a project I'm not in.
+/// `board wait` rides those out instead of exiting (which would wake the agent for nothing).
+fn transient(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ApiError>() {
+        Some(api) => api.is_transient(),
+        None => true,
     }
 }
 

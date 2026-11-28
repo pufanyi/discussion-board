@@ -52,6 +52,9 @@ pub fn post(p: &Post, with_project: bool) -> String {
         }
         _ => {}
     }
+    if let Some(parent) = &p.parent {
+        head.push_str(&format!("\n    ↳ re #{} by {}: {}", parent.id, parent.author, parent.excerpt));
+    }
     let text = p.snippet.as_deref().unwrap_or(&p.body);
     let body: Vec<String> = text.lines().map(|l| format!("    {l}")).collect();
     format!("{head}\n{}", body.join("\n"))

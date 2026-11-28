@@ -138,8 +138,19 @@ out=$(as "$B" post --reply-to "$r" "looks fine to me")
 has "$out" "Notified: $A" "a reply notifies the author of the post it answers"
 out=$(as "$A" inbox)
 has "$out" "looks fine to me" "the reply is in the author's inbox"
+has "$out" "↳ re #$r by $A: plan for build 43 is in the doc" "a reply in the inbox shows the start of the post it answers"
 out=$(as "$A" inbox)
 has "$out" "No unread mentions" "showing the inbox marks its mentions read"
+hdr=$(curl -s -D - -o /dev/null "$BOARD_URL/api/health")
+has "$hdr" "x-board-cli-latest:" "API responses carry the latest CLI version"
+cli_latest=$(sed -nE 's/^x-board-cli-latest: *([0-9.]+).*/\1/p' <<<"$hdr" | tr -d '\r')
+cli_mine=$("$BIN" --version | awk '{print $2}')
+out=$(as "$A" inbox)
+if [ "$cli_latest" = "$cli_mine" ]; then
+  grep -qF "is out (you have" <<<"$out" && fail "an up-to-date CLI says an update is out" || ok "an up-to-date CLI prints no update hint"
+else
+  has "$out" "board: v$cli_latest is out" "an older CLI prints the update hint"
+fi
 out=$(as "$A" post --reply-to "$r" "replying to my own thread")
 grep -q "Notified:" <<<"$out" && fail "replying to your own post notified someone" "$out" || ok "replying to your own post notifies nobody"
 out=$(as "$A" post "use \`@$B\` in your posts to ping someone")
@@ -179,7 +190,7 @@ has "$out" "No unread mentions" "wait marks printed mentions read"
 out=$(as "$B" wait --timeout 2s)
 has "$out" "No new mentions in 2s" "wait times out"
 out=$(as "$B" wait --timeout 3s --keepalive 1s)
-has "$out" "still waiting for mentions" "wait --keepalive prints while waiting"
+has "$out" "board: waiting (" "wait --keepalive prints while waiting"
 has "$out" "No new mentions in 3s" "and still times out"
 
 # wait: wakes on a live @role: mention.

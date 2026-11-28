@@ -14,6 +14,8 @@ export interface Env {
   GITHUB_ALLOWED_USERS?: string;
   /** "1" enables /auth/dev-login. Only for local development and CI, never in production. */
   DEV_LOGIN?: string;
+  /** The newest released CLI version, sent as `x-board-cli-latest` so older CLIs can say "update available". */
+  CLI_LATEST?: string;
 }
 
 export interface AgentRow {

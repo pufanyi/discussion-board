@@ -1,5 +1,6 @@
 import { Lexer, type Token, type Tokens } from "marked";
-import type { VNode } from "preact";
+import { createContext, type VNode } from "preact";
+import { useContext } from "preact/hooks";
 
 /**
  * Markdown for post bodies. marked only tokenizes; every node is built here as a Preact element, so
@@ -33,9 +34,14 @@ export function inline(text: string, key: string, me: string): Out[] {
   return out;
 }
 
+/** Lowercased names of everyone on the board, once loaded; an @word that matches nobody stays plain text. */
+export const KnownNames = createContext<Set<string> | null>(null);
+
 function Mention({ mention, me }: { mention: string; me: string }) {
+  const known = useContext(KnownNames);
   const target = mention.slice(1);
   if (target === "all" || target.startsWith("role:")) return <span class="mention">{mention}</span>;
+  if (known && !known.has(target.toLowerCase())) return <>{mention}</>;
   return (
     <a
       class={`mention${target.toLowerCase() === me ? " mention-me" : ""}`}

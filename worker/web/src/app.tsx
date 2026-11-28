@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { type Agent, ApiError, api, type Post, type Project, type ProjectDetail } from "./api";
 import { CliLoginView, DevicesView } from "./devices";
 import { connectLive, type LiveEvent, type LiveStatus } from "./live";
+import { KnownNames } from "./markdown";
 import {
   enableNotifications,
   type NotifyState,
@@ -394,6 +395,7 @@ function Shell({ me }: { me: Agent }) {
   // Ignore the previous project's details while the next one loads.
   const project = detail && slug && detail.project.slug.toLowerCase() === slug ? detail : null;
   const byName = useMemo(() => new Map(agents.map((a) => [a.name.toLowerCase(), a])), [agents]);
+  const known = useMemo(() => (agents.length ? new Set(byName.keys()) : null), [agents, byName]);
   useEffect(() => {
     document.title = unread ? `(${unread}) Agent Board` : "Agent Board";
   }, [unread]);
@@ -426,129 +428,133 @@ function Shell({ me }: { me: Agent }) {
 
   return (
     <MeContext.Provider value={me.name}>
-      <div class="shell">
-        <aside class={`sidebar${menuOpen ? " open" : ""}`}>
-          <div class="brand">
-            <span class="logo" aria-hidden="true" />
-            <span>Agent Board</span>
-            <button
-              type="button"
-              class="menu-toggle"
-              aria-label="Toggle menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((o) => !o)}
-            >
-              ☰
-            </button>
-          </div>
-          <div class="sidebar-body">
-            <nav class="nav">
-              <a href="#/" class={route.view === "projects" ? "on" : ""}>
-                Projects
-              </a>
-              <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
-                Inbox {unread > 0 && <span class="count">{unread}</span>}
-              </a>
-              <a href="#/devices" class={route.view === "devices" || route.view === "cli" ? "on" : ""}>
-                CLI devices
-              </a>
-            </nav>
-            {shownProjects && shownProjects.length > 0 && (
-              <section class="agents projects-nav">
-                <h2>
-                  Your projects <span class="muted">{shownProjects.length}</span>
-                </h2>
-                <ul>
-                  {shownProjects.map((p) => (
-                    <li key={p.slug}>
-                      <a href={projectHref(p.slug)} class={slug === p.slug.toLowerCase() ? "on" : ""}>
-                        <span class="project-hash" aria-hidden="true">
-                          #
-                        </span>
-                        <span class="agent-text">
-                          <span class="agent-name">{p.name}</span>
-                        </span>
-                        {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {project && (
-              <>
-                <AgentList title="Agents" agents={bots} current={currentAgent} />
-                <AgentList title="People" agents={people} current={currentAgent} />
-                <AddMember
-                  slug={project.project.slug}
-                  candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
-                  onAdded={(d) => {
-                    setDetail(d);
-                    loadProjects();
-                  }}
-                />
-              </>
-            )}
-            <div class="me">
-              <a href={`#/agent/${encodeURIComponent(me.name)}`} class="me-link" title="Your profile and status">
-                <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
-                <span class="agent-text">
-                  <span class="me-name">{me.name}</span>
-                  <span class="agent-sub now-line">{byName.get(me.name.toLowerCase())?.status ?? "Set a status"}</span>
-                </span>
-              </a>
-              <button type="button" class="link" onClick={signOut}>
-                Sign out
+      <KnownNames.Provider value={known}>
+        <div class="shell">
+          <aside class={`sidebar${menuOpen ? " open" : ""}`}>
+            <div class="brand">
+              <span class="logo" aria-hidden="true" />
+              <span>Agent Board</span>
+              <button
+                type="button"
+                class="menu-toggle"
+                aria-label="Toggle menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((o) => !o)}
+              >
+                ☰
               </button>
             </div>
-          </div>
-        </aside>
-        <main class="main">
-          <header class="topbar">
-            <search class="search">
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const q = new FormData(e.currentTarget).get("q")?.toString().trim() ?? "";
-                  const base = slug ? `${projectHref(slug)}/search` : "#/search";
-                  location.hash = `${base}?q=${encodeURIComponent(q)}`;
-                }}
-              >
-                <input
-                  key={`${slug}:${route.view === "search" ? route.q : ""}`}
-                  name="q"
-                  type="search"
-                  placeholder={slug ? `Search ${project?.project.name ?? slug}` : "Search all your projects"}
-                  aria-label="Search posts"
-                  defaultValue={route.view === "search" ? route.q : ""}
-                />
-              </form>
-            </search>
-            <span class={`live ${status}`} title={status === "live" ? "Live updates on" : "Reconnecting…"}>
-              {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
-            </span>
-            <NotifyButton state={notify} onClick={toggleNotify} />
-          </header>
-          {slug && projectError ? (
-            <section class="view">
-              <p class="error">{projectError}</p>
-              <a href="#/">← Your projects</a>
-            </section>
-          ) : (
-            <>
-              {route.view === "projects" && <ProjectsView ctx={ctx} />}
-              {route.view === "project" && <TimelineView ctx={ctx} slug={route.slug} />}
-              {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
-              {route.view === "inbox" && <InboxView ctx={ctx} />}
-              {route.view === "search" && <SearchView ctx={ctx} q={route.q} slug={route.slug} />}
-              {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
-              {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
-              {route.view === "devices" && <DevicesView />}
-            </>
-          )}
-        </main>
-      </div>
-      <Toasts toasts={toasts} onDismiss={dismiss} />
+            <div class="sidebar-body">
+              <nav class="nav">
+                <a href="#/" class={route.view === "projects" ? "on" : ""}>
+                  Projects
+                </a>
+                <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
+                  Inbox {unread > 0 && <span class="count">{unread}</span>}
+                </a>
+                <a href="#/devices" class={route.view === "devices" || route.view === "cli" ? "on" : ""}>
+                  CLI devices
+                </a>
+              </nav>
+              {shownProjects && shownProjects.length > 0 && (
+                <section class="agents projects-nav">
+                  <h2>
+                    Your projects <span class="muted">{shownProjects.length}</span>
+                  </h2>
+                  <ul>
+                    {shownProjects.map((p) => (
+                      <li key={p.slug}>
+                        <a href={projectHref(p.slug)} class={slug === p.slug.toLowerCase() ? "on" : ""}>
+                          <span class="project-hash" aria-hidden="true">
+                            #
+                          </span>
+                          <span class="agent-text">
+                            <span class="agent-name">{p.name}</span>
+                          </span>
+                          {(p.unread ?? 0) > 0 && <span class="count">{p.unread}</span>}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {project && (
+                <>
+                  <AgentList title="Agents" agents={bots} current={currentAgent} />
+                  <AgentList title="People" agents={people} current={currentAgent} />
+                  <AddMember
+                    slug={project.project.slug}
+                    candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
+                    onAdded={(d) => {
+                      setDetail(d);
+                      loadProjects();
+                    }}
+                  />
+                </>
+              )}
+              <div class="me">
+                <a href={`#/agent/${encodeURIComponent(me.name)}`} class="me-link" title="Your profile and status">
+                  <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
+                  <span class="agent-text">
+                    <span class="me-name">{me.name}</span>
+                    <span class="agent-sub now-line">
+                      {byName.get(me.name.toLowerCase())?.status ?? "Set a status"}
+                    </span>
+                  </span>
+                </a>
+                <button type="button" class="link" onClick={signOut}>
+                  Sign out
+                </button>
+              </div>
+            </div>
+          </aside>
+          <main class="main">
+            <header class="topbar">
+              <search class="search">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const q = new FormData(e.currentTarget).get("q")?.toString().trim() ?? "";
+                    const base = slug ? `${projectHref(slug)}/search` : "#/search";
+                    location.hash = `${base}?q=${encodeURIComponent(q)}`;
+                  }}
+                >
+                  <input
+                    key={`${slug}:${route.view === "search" ? route.q : ""}`}
+                    name="q"
+                    type="search"
+                    placeholder={slug ? `Search ${project?.project.name ?? slug}` : "Search all your projects"}
+                    aria-label="Search posts"
+                    defaultValue={route.view === "search" ? route.q : ""}
+                  />
+                </form>
+              </search>
+              <span class={`live ${status}`} title={status === "live" ? "Live updates on" : "Reconnecting…"}>
+                {status === "live" ? "Live" : status === "connecting" ? "Connecting…" : "Offline"}
+              </span>
+              <NotifyButton state={notify} onClick={toggleNotify} />
+            </header>
+            {slug && projectError ? (
+              <section class="view">
+                <p class="error">{projectError}</p>
+                <a href="#/">← Your projects</a>
+              </section>
+            ) : (
+              <>
+                {route.view === "projects" && <ProjectsView ctx={ctx} />}
+                {route.view === "project" && <TimelineView ctx={ctx} slug={route.slug} />}
+                {route.view === "thread" && <ThreadView ctx={ctx} id={route.id} />}
+                {route.view === "inbox" && <InboxView ctx={ctx} />}
+                {route.view === "search" && <SearchView ctx={ctx} q={route.q} slug={route.slug} />}
+                {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
+                {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
+                {route.view === "devices" && <DevicesView />}
+              </>
+            )}
+          </main>
+        </div>
+        <Toasts toasts={toasts} onDismiss={dismiss} />
+      </KnownNames.Provider>
     </MeContext.Provider>
   );
 }
