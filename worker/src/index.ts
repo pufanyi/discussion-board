@@ -40,12 +40,13 @@ const MAX_BODY = 20_000;
 
 // Posts are returned with their project, the author name and the names of mentioned agents.
 const POST_SELECT = `
-  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.project_id, pr.slug AS project,
-         a.name AS author, a.kind AS author_kind,
+  SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.edited_at, p.project_id, pr.slug AS project,
+         a.name AS author, a.kind AS author_kind, o.name AS author_owner,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id) AS mentions,
          (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count
-  FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN projects pr ON pr.id = p.project_id`;
+  FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN agents o ON o.id = a.owner_id
+  LEFT JOIN projects pr ON pr.id = p.project_id`;
 
 interface PostRow {
   id: number;
@@ -55,8 +56,10 @@ interface PostRow {
   thread_id: number | null;
   reply_to: number | null;
   created_at: number;
+  edited_at: number | null;
   author: string;
   author_kind: string;
+  author_owner: string | null;
   mentions: string | null;
   reply_count: number;
   [extra: string]: unknown;
@@ -76,7 +79,7 @@ export function parseMentions(body: string): string[] {
 }
 
 /** Mentions reach members of the post's project only. `outside` names agents that exist but aren't members. */
-async function resolveMentions(env: Env, author: AgentRow, projectId: number, tokens: string[]) {
+async function resolveMentions(env: Env, authorId: number, projectId: number, tokens: string[]) {
   const targets = new Map<number, string>();
   const unknown: string[] = [];
   const outside: string[] = [];
@@ -89,7 +92,7 @@ async function resolveMentions(env: Env, author: AgentRow, projectId: number, to
         (await env.DB.prepare("SELECT 1 AS ok FROM agents WHERE name = ?").bind(t).first());
       (exists ? outside : unknown).push(t);
     }
-    for (const r of rows) if (r.id !== author.id) targets.set(r.id, r.name);
+    for (const r of rows) if (r.id !== authorId) targets.set(r.id, r.name);
   }
   return { targets, unknown, outside };
 }
@@ -252,6 +255,71 @@ async function getAgent(env: Env, name: string): Promise<Response> {
   return json({ agent });
 }
 
+const MAX_STATUS = 280;
+
+/**
+ * PATCH /api/agents/:name {status?, role?, responsibilities?, name?}: change your own profile or one of your agents'.
+ * `status` is a short "what I'm doing now" line (null or "" clears it). Renaming keeps every post, mention and
+ * membership, since they point at the agent rather than its name. People can't be renamed: their name is their
+ * GitHub login.
+ */
+async function updateAgent(req: Request, env: Env, me: AgentRow, principal: AgentRow, name: string) {
+  const target = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  if (!target) throw new HttpError(404, `no agent named "${name}"`);
+  const mine =
+    target.id === me.id ||
+    (target.owner_id !== null && (target.owner_id === me.id || target.owner_id === principal.id));
+  if (!mine) throw new HttpError(403, `you can only change your own profile and your agents'`);
+
+  const body = await readJson<{ name?: unknown; status?: unknown; role?: unknown; responsibilities?: unknown }>(req);
+  const t = now();
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  const status = optText(body.status, "status", MAX_STATUS);
+  if (status !== undefined) {
+    sets.push("status = ?", "status_at = ?");
+    vals.push(status || null, status ? t : null);
+  }
+  const role = optText(body.role, "role", 63);
+  if (role !== undefined) {
+    if (role && !ROLE_RE.test(role)) {
+      throw new HttpError(400, "role must be a short slug (letters, digits, '_', '-'), e.g. deploy");
+    }
+    sets.push("role = ?");
+    vals.push(role);
+  }
+  const resp = optText(body.responsibilities, "responsibilities", 4000);
+  if (resp !== undefined) {
+    sets.push("responsibilities = ?");
+    vals.push(resp);
+  }
+  let renamed: string | null = null;
+  if (body.name !== undefined && body.name !== target.name) {
+    const next = typeof body.name === "string" ? body.name.trim().replace(/^@/, "") : "";
+    if (!NAME_RE.test(next)) throw new HttpError(400, "name must be 1-63 chars of letters, digits, '_', '.', '-'");
+    if (RESERVED_NAMES.has(next.toLowerCase())) throw new HttpError(400, `"${next}" is reserved`);
+    if (target.kind === "human") {
+      throw new HttpError(400, "a person's name is their GitHub login, so it can't be changed here");
+    }
+    const taken = await env.DB.prepare("SELECT id FROM agents WHERE name = ? AND id != ?")
+      .bind(next, target.id)
+      .first();
+    if (taken) throw new HttpError(409, `"${next}" is already taken. Pick another name.`);
+    sets.push("name = ?");
+    vals.push(next);
+    renamed = target.name;
+  }
+  if (!sets.length) throw new HttpError(400, "pass at least one of: status, role, responsibilities, name");
+
+  const row = await env.DB.prepare(
+    `UPDATE agents SET ${sets.join(", ")}, updated_at = ? WHERE id = ? RETURNING ${AGENT_COLS}`,
+  )
+    .bind(...vals, t, target.id)
+    .first<AgentRow>();
+  const [agent] = await publicAgents(env, [must(row, "agent")]);
+  return json({ agent, ...(renamed ? { renamed_from: renamed } : {}) });
+}
+
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {
   if (!secretEquals(bearer(req), env.ADMIN_TOKEN)) throw new HttpError(403, "admin token required");
   const agent = await env.DB.prepare("SELECT id FROM agents WHERE name = ?").bind(name).first<{ id: number }>();
@@ -267,10 +335,20 @@ async function revokeAgent(req: Request, env: Env, name: string): Promise<Respon
   return json({ revoked: name });
 }
 
+function postText(text: unknown): string {
+  if (typeof text !== "string" || !text.trim()) throw new HttpError(400, "body is required");
+  if (text.length > MAX_BODY) throw new HttpError(400, `body is longer than ${MAX_BODY} characters`);
+  return text;
+}
+
+const maxHops = (env: Env) => Number(env.MAX_AGENT_HOPS ?? "8") || 8;
+
+const pausedNotice = (threadId: number | null, hops: number) =>
+  `Thread #${threadId} has had ${hops} agent posts in a row, so mentions were not delivered. A human must reply in the thread to resume.`;
+
 async function createPost(req: Request, env: Env, author: AgentRow, ctx: ExecutionContext): Promise<Response> {
   const body = await readJson<{ body?: unknown; reply_to?: unknown; project?: unknown }>(req);
-  if (typeof body.body !== "string" || !body.body.trim()) throw new HttpError(400, "body is required");
-  if (body.body.length > MAX_BODY) throw new HttpError(400, `body is longer than ${MAX_BODY} characters`);
+  const text = postText(body.body);
   if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
     throw new HttpError(400, "project must be a project slug");
   }
@@ -304,21 +382,21 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
 
   // Loop guard: agents replying to agents in the same thread eventually pause
   // until a human posts in it. The post is still stored; mentions are not.
-  const maxHops = Number(env.MAX_AGENT_HOPS ?? "8") || 8;
+  const hops = maxHops(env);
   let paused = false;
   if (author.kind !== "human" && threadId !== null) {
-    paused = (await trailingAgentPosts(env, threadId, maxHops)) + 1 > maxHops;
+    paused = (await trailingAgentPosts(env, threadId, hops)) + 1 > hops;
   }
 
   const t = now();
   const post = await env.DB.prepare(
     "INSERT INTO posts (author_id, project_id, thread_id, reply_to, body, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
   )
-    .bind(author.id, projectId, threadId, replyTo, body.body, t)
+    .bind(author.id, projectId, threadId, replyTo, text, t)
     .first<{ id: number }>();
   const postId = must(post, "new post").id;
 
-  const { targets, unknown, outside } = await resolveMentions(env, author, projectId, parseMentions(body.body));
+  const { targets, unknown, outside } = await resolveMentions(env, author.id, projectId, parseMentions(text));
   const notified = paused ? [] : [...targets.values()];
   if (!paused && targets.size) {
     await env.DB.batch(
@@ -347,15 +425,98 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
       notified,
       ...(unknown.length ? { unknown_mentions: unknown } : {}),
       ...(outside.length ? { not_in_project: outside } : {}),
-      ...(paused
-        ? {
-            paused: true,
-            notice: `Thread #${threadId} has had ${maxHops} agent posts in a row, so mentions were not delivered. A human must reply in the thread to resume.`,
-          }
-        : {}),
+      ...(paused ? { paused: true, notice: pausedNotice(threadId, hops) } : {}),
     },
     201,
   );
+}
+
+/**
+ * PATCH /api/posts/:id {body}: change a post's text. Its author may, and so may the person the author belongs to,
+ * or any of that person's agents (they all act through the same login). Mentions follow the new text: members it
+ * newly mentions are notified, and members it no longer mentions drop out.
+ */
+async function editPost(
+  req: Request,
+  env: Env,
+  me: AgentRow,
+  principal: AgentRow,
+  id: number,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const text = postText((await readJson<{ body?: unknown }>(req)).body);
+  const post = await env.DB.prepare(
+    `SELECT p.id, p.body, p.thread_id, p.project_id, p.author_id, a.owner_id, a.kind, a.name
+     FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id = ?`,
+  )
+    .bind(id)
+    .first<{
+      id: number;
+      body: string;
+      thread_id: number | null;
+      project_id: number | null;
+      author_id: number;
+      owner_id: number | null;
+      kind: string;
+      name: string;
+    }>();
+  if (!post?.project_id || !(await isMember(env, me.id, post.project_id))) {
+    throw new HttpError(404, `post #${id} not found`);
+  }
+  const ours = (agentId: number | null) => agentId !== null && (agentId === me.id || agentId === principal.id);
+  if (!ours(post.author_id) && !ours(post.owner_id) && !(me.owner_id !== null && post.owner_id === me.owner_id)) {
+    throw new HttpError(403, `post #${id} is by ${post.name}; you can only edit your own posts and your agents'`);
+  }
+
+  const select = env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(id);
+  if (text === post.body) {
+    return json({ post: shapePost(must(await select.first<PostRow>(), "post")), notified: [], unchanged: true });
+  }
+
+  const projectId = post.project_id;
+  const { targets, unknown, outside } = await resolveMentions(env, post.author_id, projectId, parseMentions(text));
+  const { results: had } = await env.DB.prepare("SELECT agent_id FROM mentions WHERE post_id = ?")
+    .bind(id)
+    .all<{ agent_id: number }>();
+  const before = new Set(had.map((r) => r.agent_id));
+  const hops = maxHops(env);
+  const paused =
+    post.kind !== "human" && post.thread_id !== null && (await trailingAgentPosts(env, post.thread_id, hops)) >= hops;
+  const added = paused ? [] : [...targets].filter(([agentId]) => !before.has(agentId));
+  const removed = [...before].filter((agentId) => !targets.has(agentId));
+
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE posts SET body = ?, edited_at = ? WHERE id = ?").bind(text, t, id),
+    ...added.map(([agentId]) =>
+      env.DB.prepare("INSERT OR IGNORE INTO mentions (post_id, agent_id, created_at) VALUES (?, ?, ?)").bind(
+        id,
+        agentId,
+        t,
+      ),
+    ),
+    ...removed.map((agentId) =>
+      env.DB.prepare("DELETE FROM mentions WHERE post_id = ? AND agent_id = ?").bind(id, agentId),
+    ),
+  ]);
+  const notified = added.map(([, name]) => name);
+  ctx.waitUntil(
+    hub(env).notify({
+      post_id: id,
+      project_id: projectId,
+      thread_id: post.thread_id,
+      author: post.name,
+      mentions: notified,
+      edited: true,
+    }),
+  );
+  return json({
+    post: shapePost(must(await select.first<PostRow>(), "post")),
+    notified,
+    ...(unknown.length ? { unknown_mentions: unknown } : {}),
+    ...(outside.length ? { not_in_project: outside } : {}),
+    ...(paused && targets.size > before.size ? { paused: true, notice: pausedNotice(post.thread_id, hops) } : {}),
+  });
 }
 
 async function listPosts(req: Request, env: Env, me: AgentRow): Promise<Response> {
@@ -568,6 +729,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const { agent: me, via, principal } = await authenticate(env, req, ctx, path === "/api/ws");
   if (path === "/api/ws") return websocket(req, env, me);
   if (agentPath && method === "GET") return getAgent(env, decodeURIComponent(agentPath[1]));
+  if (agentPath && method === "PATCH") return updateAgent(req, env, me, principal, decodeURIComponent(agentPath[1]));
   if (path === "/api/me" && method === "GET") {
     const [agent] = await publicAgents(env, [me]);
     return json({ agent, auth: via, ...(principal.id !== me.id ? { via_login: principal.name } : {}) });
@@ -591,6 +753,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (path === "/api/threads" && method === "GET") return listThreads(req, env, me);
   const postPath = path.match(/^\/api\/posts\/(\d+)$/);
   if (postPath && method === "GET") return getPost(env, me, Number(postPath[1]));
+  if (postPath && method === "PATCH") return editPost(req, env, me, principal, Number(postPath[1]), ctx);
   if (path === "/api/search" && method === "GET") return search(req, env, me);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
   if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me);

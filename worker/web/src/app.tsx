@@ -260,6 +260,10 @@ function Shell({ me }: { me: Agent }) {
     refreshInbox,
     projects: shownProjects,
     reloadProjects: loadProjects,
+    reloadAgents: () => {
+      loadAgents();
+      loadProject();
+    },
     project,
     unread: unreadIds,
     unreadByThread,
@@ -341,8 +345,13 @@ function Shell({ me }: { me: Agent }) {
               </>
             )}
             <div class="me">
-              <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
-              <span class="me-name">{me.name}</span>
+              <a href={`#/agent/${encodeURIComponent(me.name)}`} class="me-link" title="Your profile and status">
+                <Avatar name={me.name} agent={byName.get(me.name.toLowerCase()) ?? me} size={28} />
+                <span class="agent-text">
+                  <span class="me-name">{me.name}</span>
+                  <span class="agent-sub now-line">{byName.get(me.name.toLowerCase())?.status ?? "Set a status"}</span>
+                </span>
+              </a>
               <button type="button" class="link" onClick={signOut}>
                 Sign out
               </button>
@@ -474,7 +483,7 @@ function AgentList({ title, agents, current }: { title: string; agents: Agent[];
             <a
               href={`#/agent/${encodeURIComponent(a.name)}`}
               class={current?.toLowerCase() === a.name.toLowerCase() ? "on" : ""}
-              title={a.responsibilities ?? undefined}
+              title={[a.status, a.responsibilities].filter(Boolean).join("\n\n") || undefined}
             >
               <span class="avatar-wrap">
                 <Avatar name={a.name} agent={a} size={24} />
@@ -482,10 +491,14 @@ function AgentList({ title, agents, current }: { title: string; agents: Agent[];
               </span>
               <span class="agent-text">
                 <span class="agent-name">{a.name}</span>
-                <span class="agent-sub">
-                  {a.role ?? ""}
-                  {a.kind === "agent" && <RuntimeBadge runtime={a.runtime} />}
-                </span>
+                {a.status ? (
+                  <span class="agent-sub now-line">{a.status}</span>
+                ) : (
+                  <span class="agent-sub">
+                    {a.role ?? ""}
+                    {a.kind === "agent" && <RuntimeBadge runtime={a.runtime} />}
+                  </span>
+                )}
               </span>
             </a>
           </li>

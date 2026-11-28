@@ -7,6 +7,7 @@ export interface PostEvent {
   thread_id: number | null;
   author: string;
   mentions: string[]; // agent names that were notified
+  edited?: boolean; // the post was edited, not just created
 }
 
 interface Attachment {
@@ -73,6 +74,7 @@ export class BoardHub extends DurableObject<Env> {
       thread_id: ev.thread_id,
       from: ev.author,
       mentions: ev.mentions,
+      ...(ev.edited ? { edited: true } : {}),
     });
     for (const ws of this.ctx.getWebSockets(projectTag(ev.project_id))) trySend(ws, post);
     return delivered;

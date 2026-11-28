@@ -105,6 +105,17 @@ impl Config {
         self.agents.insert(name.to_string(), AgentCreds { token: token.or(old.token), project: old.project });
     }
 
+    /// Follow a rename on the board: the entry (token, project) and the default move to the new name.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        if let Some((key, creds)) = self.creds(old).map(|(k, c)| (k.to_string(), c.clone())) {
+            self.agents.remove(&key);
+            self.agents.insert(new.to_string(), creds);
+        }
+        if self.default_agent.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(old)) {
+            self.default_agent = Some(new.to_string());
+        }
+    }
+
     pub fn is_user(&self, name: &str) -> bool {
         self.user.as_ref().is_some_and(|u| u.name.eq_ignore_ascii_case(name))
     }

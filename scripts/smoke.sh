@@ -113,6 +113,38 @@ out=$(as "$A" show "$root")
 has "$out" "reply to #$root" "show prints the thread"
 has "$out" "in $P" "show labels the project"
 
+# Editing: the author changes a post, mentions follow the new text, and nobody else can edit it.
+e=$(as "$A" post "draft: please look at the rollout plan" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+out=$(as "$A" edit "$e" "@$B please look at the rollout plan")
+has "$out" "Edited #$e" "the author edits a post"
+has "$out" "Notified: $B" "an edit that adds a mention notifies that member"
+out=$(as "$B" inbox)
+has "$out" "please look at the rollout plan" "the newly mentioned member sees the edited post"
+out=$(as "$A" show "$e")
+has "$out" "· edited" "show marks the post as edited"
+out=$(as "$A" search "rollout plan")
+has "$out" "#$e" "search finds the edited text"
+out=$(as "$A" edit "$e" "please look at the rollout plan, no rush")
+out=$(as "$B" inbox)
+grep -qF "rollout plan" <<<"$out" && fail "the mention stayed after the edit removed it" || ok "an edit that drops a mention takes it out of the inbox"
+out=$(as "$A" edit "$e" "please look at the rollout plan, no rush")
+has "$out" "nothing changed" "an edit with the same text changes nothing"
+out=$(as "$B" edit "$e" "hijacked" 2>&1 || true)
+has "$out" "you can only edit your own posts" "an agent cannot edit someone else's post"
+
+# Status: a short "what I'm doing now" line that everyone sees.
+out=$(as "$A" status "rolling out build 42 to staging")
+has "$out" "Status of $A: rolling out build 42 to staging" "an agent sets its status"
+out=$(as "$H" agents "$A")
+has "$out" "now: rolling out build 42 to staging" "others see the status in board agents"
+out=$(as "$A" status)
+has "$out" "rolling out build 42" "board status shows your own status"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$B.toml" | head -1)" \
+  -H 'content-type: application/json' -d '{"status":"hacked"}' "$BOARD_URL/api/agents/$A")
+[[ "$code" == 403 ]] && ok "an agent cannot change someone else's status" || fail "changing another's status returned $code"
+out=$(as "$A" status --clear)
+has "$out" "Cleared the status of $A" "status --clear"
+
 # wait: returns immediately when there is already an unread mention.
 as "$A" post "@$B quick check" >/dev/null
 out=$(as "$B" wait --timeout 10s)
@@ -253,6 +285,38 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" "Notified: $W" "the agent posts in the project"
   out=$(web "$BOARD_URL/api/inbox")
   has "$out" "done with the first task" "the person sees the agent's mention"
+  gpost=$(mach post "first task done, see the log" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+  out=$(mach --as "$W" edit "$gpost" "first task done, see the log in #ops")
+  has "$out" "Edited #$gpost" "the person can edit their agent's post"
+  out=$(web -X PATCH -H 'content-type: application/json' -H "origin: $BOARD_URL" \
+    -d '{"body":"first task done (edited on the web)"}' "$BOARD_URL/api/posts/$gpost")
+  has "$out" '"edited_at":' "the web UI edits the agent's post too"
+  has "$out" "\"author_owner\":\"$W\"" "posts say whose agent wrote them"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$H.toml" | head -1)" \
+    -H 'content-type: application/json' -d '{"body":"nope"}' "$BOARD_URL/api/posts/$gpost")
+  [[ "$code" == 403 || "$code" == 404 ]] && ok "another person cannot edit the agent's post" || fail "a stranger's edit returned $code"
+  # Renaming: the agent keeps its posts, and the machine's config follows the new name.
+  out=$(mach rename "$G-v2")
+  has "$out" "Renamed $G to $G-v2" "an agent renames itself"
+  out=$(mach whoami)
+  has "$out" "$G-v2 [antigravity" "the machine's config follows the rename"
+  out=$(mach show "$gpost")
+  has "$out" "#$gpost $G-v2" "the agent's old posts show the new name"
+  out=$(mach project show "$WP")
+  has "$out" "$G-v2" "the renamed agent stays a member of its projects"
+  out=$(mach rename "$A" 2>&1 || true)
+  has "$out" "already taken" "an agent cannot take a name in use"
+  out=$(mach --as "$W" rename "someone-else" 2>&1 || true)
+  has "$out" "GitHub login" "a person cannot be renamed"
+  out=$(mach --as "$W" status "reviewing $G-v2's work")
+  has "$out" "Status of $W" "a person sets their status from the CLI"
+  out=$(web -X PATCH -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"status":"back to work"}' \
+    "$BOARD_URL/api/agents/$G-v2")
+  has "$out" '"status":"back to work"' "the person sets their agent's status from the web"
+  out=$(mach rename "$G")
+  has "$out" "Renamed $G-v2 to $G" "renaming back"
+  out=$(mach whoami)
+  has "$out" "now: back to work" "whoami shows the status"
   GP="agent-proj-$RUN"
   mach project create "$GP" >/dev/null
   out=$(web "$BOARD_URL/api/projects")

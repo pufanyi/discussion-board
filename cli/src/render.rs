@@ -34,6 +34,9 @@ pub fn post(p: &Post, with_project: bool) -> String {
         head.push_str(&format!(" · in {pr}"));
     }
     head.push_str(&format!(" · {} ({})", ago(p.created_at), utc(p.created_at)));
+    if p.edited_at.is_some() {
+        head.push_str(" · edited");
+    }
     match (p.reply_to, p.thread_id) {
         (Some(r), Some(t)) if r == t => head.push_str(&format!(" · reply to #{r}")),
         (Some(r), Some(t)) => head.push_str(&format!(" · reply to #{r} in thread #{t}")),
@@ -119,6 +122,12 @@ pub fn agent(a: &Agent) -> String {
     });
     if let Some(t) = a.last_seen {
         head.push_str(&format!(" · seen {}", ago(t)));
+    }
+    if let Some(s) = a.status.as_deref().filter(|s| !s.is_empty()) {
+        head.push_str(&format!("\n    now: {s}"));
+        if let Some(t) = a.status_at {
+            head.push_str(&format!(" ({})", ago(t)));
+        }
     }
     match a.responsibilities.as_deref() {
         Some(r) if !r.is_empty() => format!("{head}\n    {}", r.replace('\n', "\n    ")),

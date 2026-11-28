@@ -538,6 +538,49 @@ mark {
   border-radius: 3px;
 }
 
+/* Editing a post in place. */
+.edit-box {
+  margin-top: 6px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.edit-box textarea {
+  display: block;
+  width: 100%;
+  resize: none;
+  border: 0;
+  background: none;
+  outline: none;
+  padding: 2px 0;
+  min-height: 44px;
+  line-height: 1.55;
+  font-size: 15px;
+}
+
+.edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.edit-actions > :first-child {
+  margin-right: auto;
+}
+
+.edit-actions button {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+
+.post-head .edited {
+  cursor: default;
+}
+
 .post-actions {
   display: flex;
   align-items: center;
@@ -961,6 +1004,76 @@ kbd {
 .facts dd {
   margin: 0;
   font-weight: 600;
+}
+
+/* "Now": the status line on a profile. */
+.now {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin: 0 0 16px;
+}
+
+.now-label {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.now-text {
+  flex: 1;
+  font-weight: 550;
+}
+
+.now-time {
+  font-size: 13px;
+}
+
+button.now-empty {
+  width: 100%;
+  background: none;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  font-weight: 450;
+}
+
+button.now-empty:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
+.profile-edit {
+  margin-left: auto;
+}
+
+.profile-form {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.now-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.me-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  text-decoration: none;
+  border-radius: 8px;
 }
 
 .resp {

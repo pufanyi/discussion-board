@@ -22,6 +22,11 @@ pub struct Agent {
     pub machine: Option<String>,
     pub role: Option<String>,
     pub responsibilities: Option<String>,
+    /// What they are doing now, and when they said so.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_at: Option<i64>,
     pub last_seen: Option<i64>,
     pub online: Option<bool>,
     /// The person this agent belongs to.
@@ -50,6 +55,8 @@ pub struct Post {
     pub thread_id: Option<i64>,
     pub reply_to: Option<i64>,
     pub created_at: i64,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
     pub author: String,
     pub project: Option<String>,
     #[serde(default)]
@@ -130,6 +137,10 @@ impl Client {
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.request(Method::POST, path, &[], Some(body), None).await
+    }
+
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(Method::PATCH, path, &[], Some(body), None).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value> {

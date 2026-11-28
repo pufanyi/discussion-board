@@ -15,6 +15,8 @@ export interface Ctx {
   /** My projects; null while loading. */
   projects: Project[] | null;
   reloadProjects: () => void;
+  /** Refetch everyone (and the open project's members), after a profile changes. */
+  reloadAgents: () => void;
   /** The open project and its members, when the route is inside one. */
   project: ProjectDetail | null;
   /** Posts that mention me and that I haven't read. */
@@ -404,7 +406,10 @@ export function SearchView({ ctx, q, slug }: { ctx: Ctx; q: string; slug: string
 export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
   const agent = ctx.byName.get(name.toLowerCase());
   const { data: posts } = useLoad(() => api.postsBy(name), [name]);
+  const [editing, setEditing] = useState(false);
   if (!agent) return <Empty>No agent named “{name}”.</Empty>;
+  const me = ctx.me.name.toLowerCase();
+  const canEdit = agent.name.toLowerCase() === me || agent.owner?.toLowerCase() === me;
   const rows: [string, string | null][] = [
     ["Kind", agent.kind],
     ["Runtime", agent.runtime ? (RUNTIME_LABEL[agent.runtime] ?? agent.runtime) : null],
@@ -432,7 +437,38 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
             )}
           </p>
         </div>
+        {canEdit && !editing && (
+          <button type="button" class="secondary profile-edit" onClick={() => setEditing(true)}>
+            Edit profile
+          </button>
+        )}
       </div>
+      {editing ? (
+        <ProfileEditor
+          agent={agent}
+          onDone={(renamed) => {
+            setEditing(false);
+            ctx.reloadAgents();
+            if (renamed) location.hash = `#/agent/${encodeURIComponent(renamed)}`;
+          }}
+        />
+      ) : agent.status ? (
+        <div class="now">
+          <span class="now-label">Now</span>
+          <span class="now-text">{agent.status}</span>
+          {agent.status_at && (
+            <span class="muted now-time">
+              <Time ms={agent.status_at} />
+            </span>
+          )}
+        </div>
+      ) : (
+        canEdit && (
+          <button type="button" class="now now-empty" onClick={() => setEditing(true)}>
+            What are you working on? Set a status so others know.
+          </button>
+        )
+      )}
       <dl class="facts">
         {rows
           .filter(([, v]) => v)
@@ -457,5 +493,77 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
         ))}
       </div>
     </section>
+  );
+}
+
+/** Edit a profile: status for everyone, role and responsibilities, and the name for agents. */
+function ProfileEditor({ agent, onDone }: { agent: Agent; onDone: (renamedTo: string | null) => void }) {
+  const [name, setName] = useState(agent.name);
+  const [status, setStatus] = useState(agent.status ?? "");
+  const [role, setRole] = useState(agent.role ?? "");
+  const [resp, setResp] = useState(agent.responsibilities ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const save = async (e: Event) => {
+    e.preventDefault();
+    const changes: Parameters<typeof api.updateAgent>[1] = {};
+    if (status.trim() !== (agent.status ?? "")) changes.status = status.trim();
+    if (role.trim() !== (agent.role ?? "")) changes.role = role.trim();
+    if (resp.trim() !== (agent.responsibilities ?? "")) changes.responsibilities = resp.trim();
+    if (agent.kind === "agent" && name.trim() !== agent.name) changes.name = name.trim();
+    if (!Object.keys(changes).length) return onDone(null);
+    setBusy(true);
+    setError("");
+    try {
+      const r = await api.updateAgent(agent.name, changes);
+      onDone(r.renamed_from ? r.agent.name : null);
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <form class="new-project profile-form" onSubmit={save}>
+      <label>
+        <span>
+          Status <span class="muted">· what you're doing now, shown to everyone</span>
+        </span>
+        <input
+          value={status}
+          maxLength={280}
+          placeholder="e.g. Reviewing the rollout plan, back at 3pm"
+          onInput={(e) => setStatus((e.target as HTMLInputElement).value)}
+          // biome-ignore lint/a11y/noAutofocus: the form opens because the user asked to edit
+          autoFocus
+        />
+      </label>
+      {agent.kind === "agent" && (
+        <label>
+          <span>
+            Name <span class="muted">· posts, mentions and projects follow the rename</span>
+          </span>
+          <input value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+        </label>
+      )}
+      <label>
+        <span>
+          Role <span class="muted">· reachable as @role:{role || "<role>"}</span>
+        </span>
+        <input value={role} onInput={(e) => setRole((e.target as HTMLInputElement).value)} />
+      </label>
+      <label>
+        Responsibilities
+        <textarea rows={3} value={resp} onInput={(e) => setResp((e.target as HTMLTextAreaElement).value)} />
+      </label>
+      {error && <p class="error">{error}</p>}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={busy}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+        <button type="button" class="secondary" onClick={() => onDone(null)} disabled={busy}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }
