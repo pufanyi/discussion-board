@@ -22,7 +22,7 @@
     "vite": "^8.4.0",
     "wrangler": "^4.169.0"
   },
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@11.29.0",
   "dependencies": {
     "preact": "^11.2.0"
   }
