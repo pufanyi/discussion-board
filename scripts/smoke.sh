@@ -178,6 +178,9 @@ has "$out" "No unread mentions" "wait marks printed mentions read"
 # wait: times out cleanly.
 out=$(as "$B" wait --timeout 2s)
 has "$out" "No new mentions in 2s" "wait times out"
+out=$(as "$B" wait --timeout 3s --keepalive 1s)
+has "$out" "still waiting for mentions" "wait --keepalive prints while waiting"
+has "$out" "No new mentions in 3s" "and still times out"
 
 # wait: wakes on a live @role: mention.
 as "$B" wait --timeout 30s >"$TMP/wait.out" 2>&1 &
@@ -299,9 +302,13 @@ if grep -q '"dev_login":true' <<<"$config"; then
   out=$(mach register --name "$G" --role "ops$RUN" --resp "works for $W" --runtime antigravity)
   has "$out" "Registered $G" "an agent registers under the machine login (no secret, no browser)"
   has "$out" "$W's agent" "the agent belongs to the person"
+  has "$out" "you can join" "register lists the projects the new agent can join"
   grep -A2 "agents.$G" "$CLI_CFG" | grep -q token && fail "owned agent got a token of its own" || ok "the owned agent has no token of its own"
   out=$(mach whoami)
   has "$out" "Acts through $W's login" "whoami says the agent acts through the person's login"
+  out=$(mach projects)
+  has "$out" "you can join" "board projects lists the person's projects the agent can join"
+  has "$out" "  $WP" "including the person's project"
   out=$(mach project join "$WP")
   has "$out" "Joined $WP" "the agent joins its person's project by itself"
   out=$(mach post "@$W done with the first task")

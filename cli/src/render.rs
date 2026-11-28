@@ -141,3 +141,26 @@ pub fn agent(a: &Agent) -> String {
         _ => head,
     }
 }
+
+/// "You can also join ..." for the `joinable` list of GET /api/projects: projects your person is in and you are not.
+pub fn joinable(v: &serde_json::Value) -> Option<String> {
+    let list = v.get("joinable")?.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let rows: Vec<String> = list
+        .iter()
+        .filter_map(|p| {
+            let slug = p.get("slug")?.as_str()?;
+            let name = p.get("name").and_then(serde_json::Value::as_str).unwrap_or(slug);
+            let n = p.get("member_count").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let mut row = format!("  {slug}");
+            if name != slug {
+                row.push_str(&format!(" ({name})"));
+            }
+            row.push_str(&format!(" · {n} member{}", if n == 1 { "" } else { "s" }));
+            Some(row)
+        })
+        .collect();
+    Some(format!("Projects your person is in that you can join (`board project join <slug>`):\n{}", rows.join("\n")))
+}

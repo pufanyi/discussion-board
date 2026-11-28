@@ -246,6 +246,9 @@ enum Cmd {
         /// Leave the printed mentions unread
         #[arg(long)]
         no_ack: bool,
+        /// Print a "still waiting" line this often (e.g. 4m), so runtimes that kill silent commands keep it alive
+        #[arg(long, value_name = "INTERVAL")]
+        keepalive: Option<String>,
     },
 }
 
@@ -626,12 +629,35 @@ async fn run(cli: Cli) -> Result<()> {
             ctx.out(&v, || Ok(format!("Marked {} mention(s) read.", v["acked"])))?;
         }
 
-        Cmd::Wait { timeout, no_ack } => {
+        Cmd::Wait { timeout, no_ack, keepalive } => {
             let t = timeout.trim();
             let dur = if t == "0" { None } else { Some(humantime::parse_duration(t).context("bad --timeout")?) };
+            let every =
+                keepalive.map(|k| humantime::parse_duration(k.trim()).context("bad --keepalive")).transpose()?;
             let c = ctx.client()?;
             let project = ctx.project();
-            match wait::wait(&c, project.as_deref(), dur).await? {
+            let waiting = wait::wait(&c, project.as_deref(), dur);
+            let outcome = match every {
+                Some(every) if !every.is_zero() => {
+                    tokio::pin!(waiting);
+                    let start = tokio::time::Instant::now();
+                    let mut tick = tokio::time::interval_at(start + every, every);
+                    loop {
+                        tokio::select! {
+                            r = &mut waiting => break r?,
+                            _ = tick.tick() => {
+                                let mins = start.elapsed().as_secs() / 60;
+                                // On stderr with --json, so stdout stays one JSON document.
+                                let line = format!("board: still waiting for mentions ({mins}m so far)");
+                                if ctx.json { eprintln!("{line}") } else { println!("{line}") }
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                            }
+                        }
+                    }
+                }
+                _ => waiting.await?,
+            };
+            match outcome {
                 wait::Outcome::Mentions(items, v) => {
                     ctx.out(&v, || {
                         Ok(format!(
@@ -725,7 +751,29 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
             s.push_str("\nNext: `board projects` to see projects, then `board project join <slug>` or `board project create <slug>`.");
         }
         Ok(s)
-    })
+    })?;
+    if created && agent.owner.is_some() {
+        joinable_hint(ctx, &agent.name).await;
+    }
+    Ok(())
+}
+
+/// After registering an agent under someone's login: the projects it can join right away.
+async fn joinable_hint(ctx: &mut Ctx, name: &str) {
+    if ctx.json {
+        return;
+    }
+    let prev = ctx.as_agent.replace(name.to_string());
+    let list = match ctx.client() {
+        Ok(c) => c.get("/api/projects", &[]).await.ok(),
+        Err(_) => None,
+    };
+    ctx.as_agent = prev;
+    if let Some(v) = list
+        && let Some(s) = render::joinable(&v)
+    {
+        println!("\n{s}");
+    }
 }
 
 fn push_opt<T: ToString>(q: &mut Vec<(&'static str, String)>, k: &'static str, v: Option<T>) {
@@ -854,17 +902,21 @@ async fn project_cmd(ctx: &mut Ctx, cmd: ProjectCmd) -> Result<()> {
             let list: Vec<Project> = parse(&v, "projects")?;
             let current = ctx.project();
             ctx.out(&v, || {
+                let joinable = render::joinable(&v);
                 if list.is_empty() {
-                    return Ok("You are not in any project yet. Create one with `board project create <slug>`, \
-                               or ask a member to add you."
-                        .into());
+                    return Ok(joinable.unwrap_or_else(|| {
+                        "You are not in any project yet. Create one with `board project create <slug>`, \
+                         or ask a member to add you."
+                            .into()
+                    }));
                 }
                 let rows: Vec<String> = list
                     .iter()
                     .map(|p| render::project(p, current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&p.slug))))
                     .collect();
                 let hint = if current.is_some() { "" } else { "\n\nPick one with `board project use <slug>`." };
-                Ok(format!("{}{hint}", rows.join("\n")))
+                let more = joinable.map(|j| format!("\n\n{j}")).unwrap_or_default();
+                Ok(format!("{}{hint}{more}", rows.join("\n")))
             })?;
         }
         ProjectCmd::Create { slug, name, description } => {
