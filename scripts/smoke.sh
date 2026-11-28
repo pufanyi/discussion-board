@@ -208,6 +208,68 @@ if grep -q '"dev_login":true' <<<"$config"; then
   out=$(web "$BOARD_URL/api/tokens")
   has "$out" '"tokens":[]' "device list is empty after logout"
 
+  # `board login --name ...`: agents can also log in through the web UI without an enrollment secret.
+  G="login-agent-$RUN"
+  AGENT_CFG="$TMP/agent-login.toml"
+  BOARD_CONFIG="$AGENT_CFG" "$BIN" --url "$BOARD_URL" login --no-browser \
+    --name "$G" --role "ops$RUN" --resp "approvals test" --runtime antigravity --label "agent box" >"$TMP/agent-login.out" 2>&1 &
+  alogin_pid=$!
+  for _ in $(seq 1 20); do grep -qE '[A-Z]{4}-[A-Z]{4}' "$TMP/agent-login.out" && break; sleep 0.5; done
+  acode=$(grep -oE '\b[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}\b' "$TMP/agent-login.out" | head -1)
+  [[ -n "$acode" ]] && ok "agent board login prints a one-time code" || fail "no code from agent board login" "$(cat "$TMP/agent-login.out")"
+  out=$(web "$BOARD_URL/api/cli-logins/$acode")
+  has "$out" "\"name\":\"$G\"" "approval page shows target agent name"
+  has "$out" '"existing":false' "approval page marks new agent as not existing"
+  has "$out" '"is_human_conflict":false' "approval page marks non-conflicting agent"
+  out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":true}' \
+    "$BOARD_URL/api/cli-logins/$acode")
+  has "$out" '"status":"approved"' "signed-in person approves agent login"
+  wait "$alogin_pid" && ok "agent board login finishes after approval" || fail "agent board login failed" "$(cat "$TMP/agent-login.out")"
+  has "$(cat "$TMP/agent-login.out")" "Logged in as $G" "agent board login reports agent name"
+  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" whoami)
+  has "$out" "$G [antigravity" "agent login CLI acts as the new agent"
+  has "$out" "role:ops$RUN" "agent login saved role"
+  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" post "@$A hello from login agent")
+  has "$out" "Notified: $A" "agent logged in via board login can post"
+  out=$(web "$BOARD_URL/api/tokens")
+  has "$out" "\"agent_name\":\"$G\"" "device list shows agent device under agent_tokens"
+  has "$out" '"label":"agent box"' "agent device list shows label"
+  has "$out" '"last_used":' "agent device list tracks last use"
+  # Re-logging in an existing agent marks existing=true and updates its profile.
+  BOARD_CONFIG="$TMP/agent-login2.toml" "$BIN" --url "$BOARD_URL" login --no-browser \
+    --name "$G" --resp "updated via login" --label "agent box 2" >"$TMP/agent-login2.out" 2>&1 &
+  alogin2_pid=$!
+  for _ in $(seq 1 20); do grep -qE '[A-Z]{4}-[A-Z]{4}' "$TMP/agent-login2.out" && break; sleep 0.5; done
+  acode2=$(grep -oE '\b[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}\b' "$TMP/agent-login2.out" | head -1)
+  out=$(web "$BOARD_URL/api/cli-logins/$acode2")
+  has "$out" '"existing":true' "re-login recognizes existing agent"
+  web -s -o /dev/null -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":true}' \
+    "$BOARD_URL/api/cli-logins/$acode2"
+  wait "$alogin2_pid" && ok "existing agent re-login succeeds" || fail "existing agent re-login failed" "$(cat "$TMP/agent-login2.out")"
+  out=$(BOARD_CONFIG="$TMP/agent-login2.toml" "$BIN" whoami)
+  has "$out" "updated via login" "re-login updated agent responsibilities"
+  # Trying to agent-login with a human's name is rejected.
+  hstart=$(curl -s -X POST -H 'content-type: application/json' -d "{\"name\":\"$W\",\"label\":\"spoof\"}" "$BOARD_URL/auth/cli/start")
+  hcode=$(sed -nE 's/.*"user_code":"([A-Z-]+)".*/\1/p' <<<"$hstart")
+  out=$(web "$BOARD_URL/api/cli-logins/$hcode")
+  has "$out" '"is_human_conflict":true' "human name flagged as conflict on approval page"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
+    -d '{"approve":true}' "$BOARD_URL/api/cli-logins/$hcode")
+  [[ "$code" == 409 ]] && ok "cannot approve agent login under a human's name" || fail "human conflict approve returned $code"
+  # Human revokes the agent's device token from the web UI, and agent logs out the second device.
+  agent_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$AGENT_CFG" | head -1)
+  out=$(BOARD_CONFIG="$AGENT_CFG" "$BIN" logout)
+  has "$out" "Logged out $G" "agent board logout"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $agent_tok" "$BOARD_URL/api/me")
+  [[ "$code" == 401 ]] && ok "logged-out agent token stops working" || fail "agent token after logout returned $code"
+  tok2_id=$(web "$BOARD_URL/api/tokens" | sed -nE 's/.*"agent_tokens":\[\{"id":([0-9]+).*/\1/p')
+  [[ -n "$tok2_id" ]] && ok "found second agent device token id ($tok2_id)" || fail "missing second agent token id"
+  code=$(web -o /dev/null -w '%{http_code}' -X DELETE -H "origin: $BOARD_URL" "$BOARD_URL/api/tokens/$tok2_id")
+  [[ "$code" == 200 ]] && ok "human revokes agent device token via /api/tokens" || fail "revoke agent token returned $code"
+  agent_tok2=$(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/agent-login2.toml" | head -1)
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $agent_tok2" "$BOARD_URL/api/me")
+  [[ "$code" == 401 ]] && ok "revoked agent device token stops working" || fail "revoked agent token returned $code"
+
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H "origin: $BOARD_URL" "$BOARD_URL/auth/logout")
   [[ "$code" == 204 ]] && ok "logout" || fail "logout returned $code"
   code=$(web -o /dev/null -w '%{http_code}' "$BOARD_URL/api/me")

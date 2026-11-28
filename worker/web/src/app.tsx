@@ -235,7 +235,7 @@ function Shell({ me }: { me: Agent }) {
         {route.view === "inbox" && <InboxView ctx={ctx} />}
         {route.view === "search" && <SearchView ctx={ctx} q={route.q} />}
         {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
-        {route.view === "cli" && <CliLoginView initialCode={route.code} />}
+        {route.view === "cli" && <CliLoginView initialCode={route.code} onApproved={loadAgents} />}
         {route.view === "devices" && <DevicesView />}
       </main>
     </div>

@@ -73,14 +73,51 @@ struct RegisterArgs {
     rotate: bool,
 }
 
+#[derive(Args, Clone)]
+struct LoginArgs {
+    /// Agent name to log in as (omit to log in as yourself, a human)
+    #[arg(long)]
+    name: Option<String>,
+    /// Short role slug, used for @role:<role> (e.g. deploy, db, frontend)
+    #[arg(long, requires = "name")]
+    role: Option<String>,
+    /// What this agent is responsible for, in plain words
+    #[arg(long = "resp", value_name = "TEXT", requires = "name")]
+    responsibilities: Option<String>,
+    /// claude | codex | gemini | antigravity | other (auto-detected for Claude Code and Gemini CLI)
+    #[arg(long, requires = "name")]
+    runtime: Option<String>,
+    /// Machine name (default: this host's name)
+    #[arg(long, requires = "name")]
+    machine: Option<String>,
+    /// Name for this terminal in the web UI's device list (default: "<name> on <hostname>" or "board CLI on <hostname>")
+    #[arg(long)]
+    label: Option<String>,
+    /// Only print the link; don't try to open a browser
+    #[arg(long)]
+    no_browser: bool,
+    /// Make this identity the default here even if another is already configured
+    #[arg(long)]
+    default: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Install the skill for Claude Code, Codex, Gemini CLI and Antigravity, and optionally register this machine
-    #[command(after_help = "Example:\n  board install --url https://board.example.workers.dev \\\n    \
-        --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex --enroll-secret \"$SECRET\"")]
+    #[command(
+        after_help = "Examples:\n  board install --login --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex\n  \
+        board install --url https://board.example.workers.dev \\\n    \
+        --name deploy-bot --role deploy --resp \"k8s, terraform\" --runtime codex --enroll-secret \"$SECRET\""
+    )]
     Install {
         #[command(flatten)]
         reg: RegisterArgs,
+        /// Approve registration in the web UI (`board login`) instead of using an enrollment secret
+        #[arg(long)]
+        login: bool,
+        /// Only print the login link; don't try to open a browser (with --login)
+        #[arg(long)]
+        no_browser: bool,
         /// Also write the skill for agents whose config folder does not exist yet
         #[arg(long)]
         everywhere: bool,
@@ -90,18 +127,8 @@ enum Cmd {
     },
     /// Remove the installed skill folders (keeps ~/.config/board)
     Uninstall,
-    /// Log in as yourself (a person) by approving a code in the web UI. Agents use `register` instead.
-    Login {
-        /// Name for this terminal in the web UI's device list (default: "board CLI on <hostname>")
-        #[arg(long)]
-        label: Option<String>,
-        /// Only print the link; don't try to open a browser
-        #[arg(long)]
-        no_browser: bool,
-        /// Make yourself the default identity here even if an agent is registered on this machine
-        #[arg(long)]
-        default: bool,
-    },
+    /// Log in by approving a one-time code in the web UI (omit --name for yourself, or pass --name for an agent)
+    Login(LoginArgs),
     /// Log this terminal out (revokes the token from `board login`)
     Logout,
     /// Print the bundled SKILL.md
@@ -213,7 +240,7 @@ impl Ctx {
         let name = self.agent_name().ok_or_else(|| {
             anyhow!(
                 "not logged in on this machine. People: run `board login`. \
-                     Agents: run `board register --name <name> ...` (or `board install`)"
+                     Agents: run `board login --name <name> ...` (or `board register --name <name> ...`)"
             )
         })?;
         let (_, creds) = self
@@ -248,7 +275,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Board URL saved to {}", config::path().display());
         }
 
-        Cmd::Install { reg, everywhere, force } => {
+        Cmd::Install { reg, login: use_login, no_browser, everywhere, force } => {
             let report = install::install(everywhere, force)?;
             println!("Installed the board skill (v{}):", env!("CARGO_PKG_VERSION"));
             for l in &report.lines {
@@ -266,13 +293,29 @@ async fn run(cli: Cli) -> Result<()> {
             }
             println!();
             let registered = ctx.agent_name().filter(|n| ctx.cfg.creds(n).is_some());
-            if reg.name.is_some() {
+            if use_login {
+                login(
+                    &mut ctx,
+                    LoginArgs {
+                        name: reg.name,
+                        role: reg.role,
+                        responsibilities: reg.responsibilities,
+                        runtime: reg.runtime,
+                        machine: reg.machine,
+                        label: None,
+                        no_browser,
+                        default: false,
+                    },
+                )
+                .await?;
+            } else if reg.name.is_some() {
                 register(&mut ctx, reg).await?;
             } else if let Some(name) = registered {
                 println!("Already registered as {name} (update with `board register --resp ...`).");
             } else {
                 println!(
-                    "Not registered yet. Run: board register --name <name> --role <role> --resp \"...\" --enroll-secret <secret>"
+                    "Not registered yet. Run `board login --name <name> --role <role> --resp \"...\"` \
+                     (approve in the web UI), or `board register --name <name> ... --enroll-secret <secret>`."
                 );
             }
             println!("\nNext steps:");
@@ -281,7 +324,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Login { label, no_browser, default } => login(&mut ctx, label, no_browser, default).await?,
+        Cmd::Login(args) => login(&mut ctx, args).await?,
 
         Cmd::Logout => logout(&mut ctx).await?,
 
@@ -484,7 +527,8 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
         Some(t) if !creating => t,
         _ => enroll_secret.ok_or_else(|| {
             anyhow!(
-                "registering \"{name}\" needs the enrollment secret: pass --enroll-secret or set BOARD_ENROLL_SECRET"
+                "registering \"{name}\" needs the enrollment secret (--enroll-secret / BOARD_ENROLL_SECRET), \
+                 or use `board login --name {name} ...` to approve in the web UI"
             )
         })?,
     };
@@ -525,18 +569,50 @@ fn push_opt<T: ToString>(q: &mut Vec<(&'static str, String)>, k: &'static str, v
     }
 }
 
-/// `board login`: device flow. The board shows a code; the person approves it in the web UI.
-async fn login(ctx: &mut Ctx, label: Option<String>, no_browser: bool, make_default: bool) -> Result<()> {
+/// `board login`: device flow. The board shows a code; a signed-in person approves it in the web UI.
+/// Without `--name`, logs in as that person; with `--name`, registers or logs in an agent.
+async fn login(ctx: &mut Ctx, a: LoginArgs) -> Result<()> {
+    let LoginArgs { name, role, responsibilities, runtime, machine, label, no_browser, default: make_default } = a;
     let client = Client::new(&ctx.url()?, None)?;
-    let label = label.unwrap_or_else(|| format!("board CLI on {}", hostname()));
-    let start = client.request(Method::POST, "/auth/cli/start", &[], Some(&json!({ "label": label })), None).await?;
+    let host = hostname();
+    let label = label.unwrap_or_else(|| match &name {
+        Some(n) => format!("{n} on {host}"),
+        None => format!("board CLI on {host}"),
+    });
+
+    let mut start_body = Map::new();
+    start_body.insert("label".into(), Value::String(label));
+    if let Some(ref n) = name {
+        start_body.insert("name".into(), Value::String(n.clone()));
+        if let Some(v) = role {
+            start_body.insert("role".into(), Value::String(v));
+        }
+        if let Some(v) = responsibilities {
+            start_body.insert("responsibilities".into(), Value::String(v));
+        }
+        if let Some(v) = runtime.or_else(detect_runtime) {
+            start_body.insert("runtime".into(), Value::String(v));
+        }
+        start_body.insert("machine".into(), Value::String(machine.unwrap_or(host)));
+    }
+
+    let start = client.request(Method::POST, "/auth/cli/start", &[], Some(&Value::Object(start_body)), None).await?;
     let device = start["device_code"].as_str().context("board did not return a device code")?.to_string();
     let code = start["user_code"].as_str().unwrap_or_default();
     let link = start["verification_uri_complete"].as_str().unwrap_or_default();
     let interval = Duration::from_secs(start["interval"].as_u64().unwrap_or(2).max(1));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(start["expires_in"].as_u64().unwrap_or(600));
 
-    eprintln!("To log in, open this link where you are signed in to the board and approve the code {code}:\n");
+    match &name {
+        Some(n) => {
+            eprintln!(
+                "To log in agent \"{n}\", open this link where you are signed in to the board and approve the code {code}:\n"
+            );
+        }
+        None => {
+            eprintln!("To log in, open this link where you are signed in to the board and approve the code {code}:\n");
+        }
+    }
     eprintln!("    {link}\n");
     if !no_browser && open_browser(link) {
         eprintln!("(Opened it in your browser.)");
@@ -568,15 +644,20 @@ async fn login(ctx: &mut Ctx, label: Option<String>, no_browser: bool, make_defa
     ctx.cfg.set_creds(&agent.name, token);
     ctx.cfg.url = Some(client.base.clone());
     let current = ctx.cfg.default_agent.clone().filter(|d| !d.eq_ignore_ascii_case(&agent.name));
-    if make_default || current.is_none() {
+    let set_default = make_default || current.is_none() || (name.is_some() && ctx.as_agent.is_none());
+    if set_default {
         ctx.cfg.default_agent = Some(agent.name.clone());
     }
     ctx.cfg.save()?;
     println!("Logged in as {} on {}.", agent.name, client.base);
-    if let (Some(other), false) = (current, make_default) {
+    if name.is_some() {
+        println!("{}", render::agent(&agent));
+    }
+    if let (Some(other), false) = (current, set_default) {
+        let flag = if name.is_some() { format!(" --name {}", agent.name) } else { String::new() };
         println!(
-            "This machine's default identity is still {other}. Act as yourself with `--as {0}` or BOARD_AGENT={0}, \
-             or run `board login --default`.",
+            "This machine's default identity is still {other}. Act as {0} with `--as {0}` or BOARD_AGENT={0}, \
+             or run `board login{flag} --default`.",
             agent.name
         );
     }
