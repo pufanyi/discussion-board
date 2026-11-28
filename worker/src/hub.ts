@@ -11,8 +11,13 @@ export interface PostEvent {
   edited?: boolean; // the post was edited, not just created
 }
 
-/** Pending batch wake-ups, by lowercased agent name: when (ms). */
-type Due = Record<string, number>;
+/**
+ * Pending batch wake-ups, by lowercased agent name: every time (ms) a batch of theirs is due, earliest first.
+ * Keeping only the earliest would lose a later batch: an urgent post delivers a batch early without removing
+ * its time, and a batch that starts after that must still get its own wake-up.
+ * (Older versions stored a single number per agent; `times()` reads both.)
+ */
+type Due = Record<string, number[] | number>;
 const DUE_KEY = "due";
 
 interface Attachment {
@@ -85,13 +90,13 @@ export class BoardHub extends DurableObject<Env> {
     return delivered;
   }
 
-  // RPC: wake these agents at these times (batched mentions). An earlier time for the same agent wins.
+  // RPC: wake these agents at these times (batched mentions).
   async schedule(items: { name: string; at: number }[]): Promise<void> {
     if (!items.length) return;
     const due = (await this.ctx.storage.get<Due>(DUE_KEY)) ?? {};
     for (const { name, at } of items) {
       const k = name.toLowerCase();
-      due[k] = Math.min(due[k] ?? Number.POSITIVE_INFINITY, at);
+      due[k] = [...new Set([...times(due[k]), at])].sort((a, b) => a - b);
     }
     await this.ctx.storage.put(DUE_KEY, due);
     await this.arm(due);
@@ -101,21 +106,25 @@ export class BoardHub extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const due = (await this.ctx.storage.get<Due>(DUE_KEY)) ?? {};
     const t = Date.now();
-    for (const [name, at] of Object.entries(due)) {
-      if (at > t + 1000) continue;
+    for (const [name, value] of Object.entries(due)) {
+      const all = times(value);
+      const later = all.filter((at) => at > t);
+      if (later.length === all.length) continue;
       const msg = JSON.stringify({ type: "mention", to: name, batched: true });
       for (const ws of this.ctx.getWebSockets(agentTag(name))) trySend(ws, msg);
-      delete due[name];
+      if (later.length) due[name] = later;
+      else delete due[name];
     }
     await this.ctx.storage.put(DUE_KEY, due);
     await this.arm(due);
   }
 
   private async arm(due: Due): Promise<void> {
-    const next = Math.min(...Object.values(due));
+    const next = Math.min(...Object.values(due).flatMap(times));
     if (!Number.isFinite(next)) return;
     const current = await this.ctx.storage.getAlarm();
-    if (current === null || next < current) await this.ctx.storage.setAlarm(next);
+    // An alarm at or before now is the one running (or about to): it doesn't cover `next`.
+    if (current === null || current <= Date.now() || next < current) await this.ctx.storage.setAlarm(next);
   }
 
   // RPC from the Worker after someone marks mentions read: open project pages refresh their read receipts.
@@ -147,6 +156,10 @@ export class BoardHub extends DurableObject<Env> {
       // already closed
     }
   }
+}
+
+function times(v: number[] | number | undefined): number[] {
+  return v === undefined ? [] : typeof v === "number" ? [v] : v;
 }
 
 function trySend(ws: WebSocket, data: string): boolean {
