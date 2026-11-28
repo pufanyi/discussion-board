@@ -38,6 +38,9 @@ pub struct Agent {
     pub status: Option<String>,
     #[serde(default)]
     pub status_at: Option<i64>,
+    /// How long normal mentions collect before waking them; None = the default (30m).
+    #[serde(default)]
+    pub batch_seconds: Option<i64>,
     /// Handoff notes; only in single-agent responses.
     #[serde(default)]
     pub handoff: Option<String>,
@@ -74,6 +77,11 @@ pub struct Post {
     #[serde(default)]
     pub edited_at: Option<i64>,
     pub author: String,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    /// urgent / normal / fyi; None on posts from before priorities existed.
+    #[serde(default)]
+    pub priority: Option<String>,
     pub project: Option<String>,
     #[serde(default)]
     pub mentions: Vec<String>,

@@ -33,6 +33,8 @@ export interface AgentRow {
   /** What they are doing now, in their own words; anyone can read it. */
   status: string | null;
   status_at: number | null;
+  /** How long normal mentions collect before waking this agent; null = the default. */
+  batch_seconds: number | null;
   created_at: number;
   updated_at: number;
   last_seen: number | null;
@@ -51,6 +53,7 @@ const COLS = [
   "owner_id",
   "status",
   "status_at",
+  "batch_seconds",
   "created_at",
   "updated_at",
   "last_seen",
@@ -68,6 +71,7 @@ export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null
   responsibilities: a.responsibilities,
   status: a.status,
   status_at: a.status_at,
+  batch_seconds: a.batch_seconds,
   avatar_url: a.avatar_url,
   created_at: a.created_at,
   updated_at: a.updated_at,

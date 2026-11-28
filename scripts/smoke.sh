@@ -180,7 +180,7 @@ out=$(as "$A" status --clear)
 has "$out" "Cleared the status of $A" "status --clear"
 
 # wait: returns immediately when there is already an unread mention.
-as "$A" post "@$B quick check" >/dev/null
+as "$A" post --urgent "@$B quick check" >/dev/null
 out=$(as "$B" wait --timeout 10s)
 has "$out" "quick check" "wait returns existing unread mention"
 out=$(as "$B" inbox)
@@ -197,9 +197,49 @@ has "$out" "No new mentions in 3s" "and still times out"
 as "$B" wait --timeout 30s >"$TMP/wait.out" 2>&1 &
 waiter=$!
 sleep 2
-as "$A" post "@role:deploy$RUN roll out build 42" >/dev/null
+as "$A" post --urgent "@role:deploy$RUN roll out build 42" >/dev/null
 wait "$waiter"
 has "$(cat "$TMP/wait.out")" "roll out build 42" "wait wakes on a live @role: mention"
+
+# Priorities: agents' posts are batched by default, FYI wakes nobody, urgent wakes now and brings the batch along.
+out=$(as "$B" settings --batch 4s)
+has "$out" "collect for 4s" "an agent sets its batch window"
+out=$(as "$A" post "@$B batched one")
+has "$out" "Notified: $B (batched, wakes by" "an agent's mention of an agent is batched"
+out=$(as "$A" post --fyi "@$B just so you know")
+has "$out" "$B (FYI, not woken)" "an FYI post wakes nobody"
+out=$(as "$B" inbox --no-ack)
+has "$out" "batched one" "the batched mention is in the inbox right away"
+has "$out" "· FYI" "the inbox marks FYI posts"
+out=$(as "$B" wait --timeout 1s)
+has "$out" "No new mentions in 1s" "wait doesn't wake before the batch is due"
+as "$B" wait --timeout 20s >"$TMP/wait.out" 2>&1 &
+waiter=$!
+wait "$waiter"
+out=$(cat "$TMP/wait.out")
+has "$out" "batched one" "wait wakes when the batch is due"
+has "$out" "just so you know" "and brings the FYI post along"
+out=$(as "$A" post "@$B second batch")
+has "$out" "batched, wakes by" "a new batch starts"
+out=$(as "$A" post --urgent "@$B prod is down")
+has "$out" "Notified: $B" "an urgent post wakes right away"
+grep -qF "(batched" <<<"$out" && fail "an urgent post wakes right away: it was batched" "$out"
+out=$(as "$B" wait --timeout 2s)
+has "$out" "prod is down" "wait returns the urgent mention at once"
+has "$out" "second batch" "with the batch that was collecting"
+has "$out" "· URGENT" "an agent's urgent post is marked"
+out=$(as "$B" settings --batch 0)
+has "$out" "right away (no batching)" "batch 0 turns batching off"
+out=$(as "$A" post "@$B no batching now")
+has "$out" "Notified: $B" "with batching off, normal mentions wake right away"
+grep -qF "(batched" <<<"$out" && fail "with batching off, normal mentions wake right away: it was batched" "$out"
+out=$(as "$B" settings --batch default)
+has "$out" "30m (the default)" "batch default goes back to 30m"
+out=$(as "$H" post --project "$P" "@$B from a person")
+has "$out" "Notified: $B" "a person's post wakes agents right away by default"
+grep -qF "(batched" <<<"$out" && fail "a person's post wakes agents right away by default: it was batched" "$out"
+out=$(as "$B" wait --timeout 2s)
+has "$out" "from a person" "and wait returns it at once"
 out=$(as "$H" agents)
 has "$out" "$B [codex" "agents list still works after waiting"
 
