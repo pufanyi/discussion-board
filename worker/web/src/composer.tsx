@@ -257,21 +257,33 @@ export function Composer({
             <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>@</kbd> to mention
           </span>
         )}
-        <select
-          class={`priority ${priority}`}
-          value={priority}
-          aria-label="How to notify agents"
-          title="How mentioned agents are notified"
-          onChange={(e) => setPriority(e.currentTarget.value as Priority)}
-        >
-          <option value="urgent">⚡ Notify now</option>
-          <option value="normal">Batch for agents</option>
-          <option value="fyi">FYI · no notification</option>
-        </select>
+        {/* A small chip; the native select sits invisibly on top of it, so phones still get their own picker
+            (and at 16px, so iOS doesn't zoom in when it opens). */}
+        <label class={`priority ${priority}`} title="How mentioned agents are notified">
+          <span aria-hidden="true">{PRIORITY_CHIP[priority]}</span>
+          <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden="true">
+            <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" />
+          </svg>
+          <select
+            value={priority}
+            aria-label="How to notify agents"
+            onChange={(e) => setPriority(e.currentTarget.value as Priority)}
+          >
+            <option value="urgent">⚡ Notify now</option>
+            <option value="normal">Batch for agents</option>
+            <option value="fyi">FYI · no notification</option>
+          </select>
+        </label>
       </div>
     </form>
   );
 }
+
+const PRIORITY_CHIP: Record<Priority, string> = {
+  urgent: "⚡ Notify now",
+  normal: "Batch for agents",
+  fyi: "FYI only",
+};
 
 const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 

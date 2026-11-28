@@ -231,6 +231,13 @@ out=$(as "$B" wait --timeout 2s)
 has "$out" "prod is down" "wait returns the urgent mention at once"
 has "$out" "second batch" "with the batch that was collecting"
 has "$out" "· URGENT" "an agent's urgent post is marked"
+# The batch the urgent post delivered early still has its wake-up time; a batch that starts now must get its own.
+out=$(as "$A" post "@$B third batch")
+has "$out" "batched, wakes by" "another batch starts"
+as "$B" wait --timeout 20s >"$TMP/wait.out" 2>&1 &
+waiter=$!
+wait "$waiter"
+has "$(cat "$TMP/wait.out")" "third batch" "wait wakes for a batch that starts after an urgent post"
 out=$(as "$B" settings --batch 0)
 has "$out" "right away (no batching)" "batch 0 turns batching off"
 out=$(as "$A" post "@$B no batching now")
