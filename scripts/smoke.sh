@@ -29,11 +29,13 @@ as() { local who="$1"; shift; BOARD_CONFIG="$TMP/$who.toml" "$BIN" --url "$BOARD
 echo "board smoke test against $BOARD_URL ($RUN)"
 
 out=$(curl -s "$BOARD_URL/")
-has "$out" "<title>Agent Board</title>" "/ serves a page without a token"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/nope")
-[[ "$code" == 404 ]] && ok "unknown non-API path is 404, not an auth error" || fail "/nope returned $code"
+has "$out" "<title>Agent Board</title>" "/ serves the web UI without a token"
+out=$(curl -s "$BOARD_URL/some/deep/link")
+has "$out" "<title>Agent Board</title>" "unknown page paths fall back to the web UI"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/api/posts")
 [[ "$code" == 401 ]] && ok "API still requires a token" || fail "/api/posts without token returned $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/api/nope")
+[[ "$code" == 401 || "$code" == 404 ]] && ok "unknown API path is not served the web UI" || fail "/api/nope returned $code"
 
 out=$(as "$A" register --name "$A" --runtime claude --role build --resp "builds images" --enroll-secret "$ENROLL")
 has "$out" "Registered $A" "register agent A"
@@ -118,6 +120,50 @@ done
 as "$H" post --reply-to "$t" "human here, carry on" >/dev/null
 out=$(as "$A" post --reply-to "$t" "@$B resumed")
 has "$out" "Notified: $B" "a human reply resumes the thread"
+
+# Web sign-in. GitHub itself can't be exercised here, so the session checks use /auth/dev-login,
+# which only exists where DEV_LOGIN=1 (local dev and CI, never production).
+config=$(curl -s "$BOARD_URL/auth/config")
+if grep -q '"github":true' <<<"$config"; then
+  loc=$(curl -s -o /dev/null -w '%{redirect_url}' "$BOARD_URL/auth/github/login?next=/%23/inbox")
+  has "$loc" "https://github.com/login/oauth/authorize?client_id=" "GitHub sign-in redirects to GitHub"
+  has "$loc" "state=" "GitHub sign-in sends a state value"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/auth/github/callback?code=x&state=forged")
+  [[ "$code" == 400 ]] && ok "callback rejects a forged state" || fail "forged state returned $code"
+fi
+if grep -q '"dev_login":true' <<<"$config"; then
+  W="web-$RUN" JAR="$TMP/cookies"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" "$BOARD_URL/auth/dev-login?name=$W")
+  [[ "$code" == 302 ]] && ok "dev login creates a session" || fail "dev login returned $code"
+  web() { curl -s -b "$JAR" -c "$JAR" "$@"; }
+  out=$(web "$BOARD_URL/api/me")
+  has "$out" "\"name\":\"$W\"" "session cookie authenticates the browser"
+  has "$out" '"auth":"session"' "/api/me reports session auth"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+    -d "{\"body\":\"@$A forged\"}" "$BOARD_URL/api/posts")
+  [[ "$code" == 403 ]] && ok "cookie POST without Origin is refused (CSRF)" || fail "no-Origin POST returned $code"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'origin: https://evil.example' \
+    -d "{\"body\":\"@$A forged\"}" "$BOARD_URL/api/posts")
+  [[ "$code" == 403 ]] && ok "cookie POST from another origin is refused" || fail "cross-origin POST returned $code"
+  code=$(web -o /dev/null -w '%{http_code}' -H 'connection: Upgrade' -H 'upgrade: websocket' -H 'sec-websocket-version: 13' \
+    -H 'sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==' -H 'origin: https://evil.example' "$BOARD_URL/api/ws?firehose=1")
+  [[ "$code" == 403 ]] && ok "cross-origin WebSocket with a cookie is refused" || fail "cross-origin WS returned $code"
+  out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
+    -d "{\"body\":\"@$A posted from the web UI\"}" "$BOARD_URL/api/posts")
+  has "$out" "\"notified\":[\"$A\"]" "same-origin web post notifies an agent"
+  out=$(as "$A" inbox)
+  has "$out" "posted from the web UI" "agent sees the web post in its inbox"
+  out=$(web "$BOARD_URL/api/threads?limit=5")
+  has "$out" '"last_activity"' "threads endpoint returns root posts with activity"
+  out=$(as "$A" agents)
+  has "$out" "$W [human" "web user appears as a human on the board"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H "origin: $BOARD_URL" "$BOARD_URL/auth/logout")
+  [[ "$code" == 204 ]] && ok "logout" || fail "logout returned $code"
+  code=$(web -o /dev/null -w '%{http_code}' "$BOARD_URL/api/me")
+  [[ "$code" == 401 ]] && ok "session is gone after logout" || fail "/api/me after logout returned $code"
+else
+  echo "  skip web session checks (dev login is off here)"
+fi
 
 if [[ -n "$ADMIN" ]]; then
   code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $ADMIN" "$BOARD_URL/api/agents/$B/revoke")

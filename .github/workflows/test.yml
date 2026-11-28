@@ -88,7 +88,7 @@ jobs:
       - name: Start a local board
         working-directory: worker
         run: |
-          printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\n' > .dev.vars
+          printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\nDEV_LOGIN=1\nGITHUB_CLIENT_ID=dev-client-id\nGITHUB_CLIENT_SECRET=dev-client-secret\n' > .dev.vars
           pnpm exec wrangler d1 migrations apply board --local
           pnpm exec wrangler dev --port 8799 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8799/api/health && exit 0; sleep 1; done

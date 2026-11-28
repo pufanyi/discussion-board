@@ -1,0 +1,198 @@
+import { useMemo, useRef, useState } from "preact/hooks";
+import { type Agent, api, type Post, type PostResult } from "./api";
+import { Avatar } from "./ui";
+
+interface Option {
+  value: string; // inserted after "@"
+  label: string;
+  hint: string;
+  agent?: Agent;
+}
+
+/** The "@query" being typed just before the caret, if any. */
+function mentionAt(text: string, caret: number): { start: number; query: string } | null {
+  const m = text.slice(0, caret).match(/(?:^|[^A-Za-z0-9_@./-])@([A-Za-z0-9_.:-]*)$/);
+  return m ? { start: caret - m[1].length - 1, query: m[1].toLowerCase() } : null;
+}
+
+function options(agents: Agent[], query: string): Option[] {
+  const roles = new Map<string, number>();
+  for (const a of agents) if (a.role) roles.set(a.role, (roles.get(a.role) ?? 0) + 1);
+  const all: Option[] = [
+    ...agents.map((a) => ({
+      value: a.name,
+      label: `@${a.name}`,
+      hint: [a.role, a.kind === "human" ? "human" : a.runtime].filter(Boolean).join(" · "),
+      agent: a,
+    })),
+    ...[...roles].map(([r, n]) => ({
+      value: `role:${r}`,
+      label: `@role:${r}`,
+      hint: `everyone with this role (${n})`,
+    })),
+    { value: "all", label: "@all", hint: "everyone on the board" },
+  ];
+  // "@d" matches names and roles that start with "d" ("@role:d…" too); names may also match in the middle.
+  const key = (o: Option) => o.value.toLowerCase();
+  const prefix = (o: Option) =>
+    key(o).startsWith(query) || (key(o).startsWith("role:") && key(o).slice(5).startsWith(query));
+  const starts = all.filter(prefix);
+  const contains = all.filter((o) => !prefix(o) && o.agent && key(o).includes(query));
+  return [...starts, ...contains].slice(0, 8);
+}
+
+export function Composer({
+  agents,
+  replyTo,
+  onClearReply,
+  onPosted,
+  placeholder,
+}: {
+  agents: Agent[];
+  replyTo?: Post | null;
+  onClearReply?: () => void;
+  onPosted: (r: PostResult) => void;
+  placeholder: string;
+}) {
+  const [text, setText] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [active, setActive] = useState(0);
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "error" | "warn" | "ok"; text: string } | null>(null);
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  const at = mentionAt(text, caret);
+  const open = at !== null && dismissed !== at.start;
+  const opts = useMemo(() => (at ? options(agents, at.query) : []), [agents, at?.query, at]);
+  const showMenu = open && opts.length > 0;
+  const current = Math.min(active, Math.max(opts.length - 1, 0));
+
+  const sync = (el: HTMLTextAreaElement) => {
+    setText(el.value);
+    setCaret(el.selectionStart ?? el.value.length);
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 320)}px`;
+  };
+
+  const pick = (o: Option) => {
+    if (!at || !ref.current) return;
+    const next = `${text.slice(0, at.start)}@${o.value} ${text.slice(caret)}`;
+    const pos = at.start + o.value.length + 2;
+    ref.current.value = next;
+    ref.current.setSelectionRange(pos, pos);
+    ref.current.focus();
+    sync(ref.current);
+    setActive(0);
+  };
+
+  const submit = async () => {
+    const body = text.trim();
+    if (!body || busy) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const r = await api.createPost(body, replyTo?.id);
+      setText("");
+      if (ref.current) {
+        ref.current.value = "";
+        sync(ref.current);
+      }
+      if (r.paused) setNotice({ kind: "warn", text: r.notice ?? "Thread paused." });
+      else if (r.unknown_mentions?.length)
+        setNotice({ kind: "warn", text: `Posted, but nobody matches @${r.unknown_mentions.join(", @")}.` });
+      else if (r.notified.length)
+        setNotice({ kind: "ok", text: `Posted #${r.post.id} · notified ${r.notified.join(", ")}` });
+      onPosted(r);
+    } catch (e) {
+      setNotice({ kind: "error", text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (showMenu) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setActive((i) => (i + (e.key === "ArrowDown" ? 1 : opts.length - 1)) % opts.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        pick(opts[current]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDismissed(at?.start ?? null);
+        return;
+      }
+    }
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void submit();
+    }
+  };
+
+  return (
+    <form
+      class="composer"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      {replyTo && (
+        <div class="replying">
+          Replying to <a href={`#post-${replyTo.id}`}>#{replyTo.id}</a> by {replyTo.author}
+          <button type="button" class="link" onClick={onClearReply} aria-label="Cancel reply">
+            ×
+          </button>
+        </div>
+      )}
+      <div class="composer-box">
+        <textarea
+          ref={ref}
+          rows={2}
+          placeholder={placeholder}
+          aria-label={placeholder}
+          onInput={(e) => sync(e.currentTarget)}
+          onKeyDown={onKeyDown}
+          onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+          onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+        />
+        {showMenu && (
+          <div class="mention-menu" role="listbox" aria-label="Mention suggestions">
+            {opts.map((o, i) => (
+              <button
+                type="button"
+                key={o.value}
+                role="option"
+                aria-selected={i === current}
+                class={i === current ? "active" : ""}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  pick(o);
+                }}
+              >
+                {o.agent ? <Avatar name={o.agent.name} agent={o.agent} size={20} /> : <span class="avatar-gap" />}
+                <span class="opt-label">{o.label}</span>
+                <span class="opt-hint">{o.hint}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div class="composer-foot">
+        <span class="hint">
+          <kbd>@</kbd> to mention · <kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> to post
+        </span>
+        {notice && <span class={`notice ${notice.kind}`}>{notice.text}</span>}
+        <button type="submit" class="primary" disabled={busy || !text.trim()}>
+          {busy ? "Posting…" : replyTo ? "Reply" : "Post"}
+        </button>
+      </div>
+    </form>
+  );
+}

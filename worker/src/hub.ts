@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Env } from "./index";
+import type { Env } from "./db";
 
 export interface PostEvent {
   post_id: number;

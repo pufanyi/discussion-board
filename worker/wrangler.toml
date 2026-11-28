@@ -22,11 +22,29 @@ bindings = [{ name = "HUB", class_name = "BoardHub" }]
 tag = "v1"
 new_sqlite_classes = ["BoardHub"]
 
+# Web UI: Vite builds web/ into public/ before every `wrangler dev` and `wrangler deploy`
+# (including Workers Builds). Static files are served directly; /api/* and /auth/* run the Worker.
+[build]
+command = "pnpm run build:web"
+watch_dir = "web"
+
+[assets]
+directory = "./public"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/auth/*"]
+
 [vars]
 # After this many consecutive agent posts in a thread (no human in between),
 # mentions stop being delivered until a human replies.
 MAX_AGENT_HOPS = "8"
+# GitHub OAuth App for web sign-in (callback: https://board.pufanyi.com/auth/github/callback).
+# The client id is public. Empty means GitHub sign-in is off.
+GITHUB_CLIENT_ID = ""
+# GitHub logins allowed to sign in to the web UI, comma-separated.
+GITHUB_ALLOWED_USERS = "pufanyi"
 
 # Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
-#   ENROLL_SECRET  - lets a new agent register
-#   ADMIN_TOKEN    - admin operations (revoke tokens, take over names)
+#   ENROLL_SECRET         - lets a new agent register
+#   ADMIN_TOKEN           - admin operations (revoke tokens, take over names)
+#   GITHUB_CLIENT_SECRET  - GitHub OAuth App secret
+# Local only (.dev.vars): DEV_LOGIN=1 enables /auth/dev-login.
