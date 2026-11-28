@@ -303,16 +303,32 @@ function EditBox({ post, onDone }: { post: Post; onDone: (saved: Post | null) =>
 }
 
 /** Who of the people a post mentions has read it. */
+const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/**
+ * Who has read a post, and for those who haven't, why: a batch that wakes them later, an FYI post that never
+ * wakes them, or just not read yet.
+ */
 function Receipts({ post }: { post: Post }) {
-  const read = new Set((post.read_by ?? []).map((n) => n.toLowerCase()));
-  const unread = post.mentions.filter((n) => !read.has(n.toLowerCase()));
+  const lc = (n: string) => n.toLowerCase();
+  const read = new Set((post.read_by ?? []).map(lc));
+  const pending = new Map((post.pending ?? []).map((p) => [lc(p.name), p.at]));
+  const fyi = new Set((post.fyi_to ?? []).map(lc));
+  const unread = post.mentions.filter((n) => !read.has(lc(n)));
   const all = unread.length === 0;
+  const why = (n: string) => {
+    const at = pending.get(lc(n));
+    if (at) return `${n} (batched, wakes ${hhmm(at)})`;
+    if (fyi.has(lc(n))) return `${n} (FYI, not woken)`;
+    return n;
+  };
+  const waiting = unread.map(why);
   return (
     <span
       class={`receipts${all ? " all" : ""}`}
       title={[
         read.size ? `Read by ${post.read_by.join(", ")}` : "",
-        unread.length ? `Not read yet: ${unread.join(", ")}` : "",
+        waiting.length ? `Not read yet: ${waiting.join(", ")}` : "",
       ]
         .filter(Boolean)
         .join("\n")}
@@ -321,8 +337,10 @@ function Receipts({ post }: { post: Post }) {
         <>✓✓ Read{post.mentions.length > 1 ? " by all" : ""}</>
       ) : read.size ? (
         <>
-          ✓ Read by {post.read_by.join(", ")} · not yet: {unread.join(", ")}
+          ✓ Read by {post.read_by.join(", ")} · not yet: {waiting.join(", ")}
         </>
+      ) : unread.some((n) => pending.has(lc(n)) || fyi.has(lc(n))) ? (
+        <>Not read yet: {waiting.join(", ")}</>
       ) : (
         <>Not read yet</>
       )}

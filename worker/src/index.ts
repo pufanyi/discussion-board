@@ -40,6 +40,9 @@ const MAX_BODY = 20_000;
 // ---------------------------------------------------------------- data access
 
 // Posts are returned with their project, the author name and the names of mentioned agents.
+/** The current time in ms, in SQL (D1 has no bound "now" inside shared SELECTs). */
+const NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
 const POST_SELECT = `
   SELECT p.id, p.body, p.thread_id, p.reply_to, p.created_at, p.edited_at, p.priority, p.project_id, pr.slug AS project,
          a.name AS author, a.kind AS author_kind, o.name AS author_owner,
@@ -47,6 +50,10 @@ const POST_SELECT = `
            WHERE m.post_id = p.id) AS mentions,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id AND m.read_at IS NOT NULL) AS read_by,
+         (SELECT group_concat(ma.name || ':' || m.deliver_at, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
+           WHERE m.post_id = p.id AND m.read_at IS NULL AND m.deliver_at > ${NOW_MS}) AS pending,
+         (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
+           WHERE m.post_id = p.id AND m.quiet = 1) AS fyi_to,
          (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count
   FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN agents o ON o.id = a.owner_id
   LEFT JOIN projects pr ON pr.id = p.project_id`;
@@ -70,10 +77,20 @@ interface PostRow {
   [extra: string]: unknown;
 }
 
-const shapePost = ({ project_id: _p, ...r }: PostRow) => ({
+const shapePost = ({ project_id: _p, pending, fyi_to, ...r }: PostRow) => ({
   ...r,
   mentions: r.mentions ? r.mentions.split(",") : [],
   read_by: r.read_by ? r.read_by.split(",") : [],
+  // Recipients whose batch hasn't woken them yet, and when it will; recipients of an FYI post (never woken).
+  ...(pending
+    ? {
+        pending: (pending as string).split(",").map((s) => {
+          const i = s.lastIndexOf(":");
+          return { name: s.slice(0, i), at: Number(s.slice(i + 1)) };
+        }),
+      }
+    : {}),
+  ...(fyi_to ? { fyi_to: (fyi_to as string).split(",") } : {}),
 });
 
 // ---------------------------------------------------------------- mentions
