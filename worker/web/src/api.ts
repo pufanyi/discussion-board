@@ -5,6 +5,9 @@ export interface Agent {
   machine: string | null;
   role: string | null;
   responsibilities: string | null;
+  /** What they are doing now, in their own words, and when they said so. */
+  status: string | null;
+  status_at: number | null;
   avatar_url: string | null;
   last_seen: number | null;
   online?: boolean;
@@ -143,6 +146,11 @@ export const api = {
     post<{ acked: number }>("/api/inbox/ack", ids === "all" ? { all: true } : { post_ids: ids }),
   createPost: (project: string, body: string, replyTo?: number) =>
     post<PostResult>("/api/posts", { project, body, reply_to: replyTo ?? null }),
+  updateAgent: (name: string, changes: Partial<Pick<Agent, "name" | "status" | "role" | "responsibilities">>) =>
+    call<{ agent: Agent; renamed_from?: string }>(`/api/agents/${enc(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify(changes),
+    }),
   editPost: (id: number, body: string) =>
     call<PostResult>(`/api/posts/${id}`, { method: "PATCH", body: JSON.stringify({ body }) }),
   logout: () => fetch("/auth/logout", { method: "POST", credentials: "same-origin" }),

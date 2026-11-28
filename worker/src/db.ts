@@ -28,6 +28,9 @@ export interface AgentRow {
   github_id: number | null;
   /** The person this agent belongs to; it acts through their `board login`. */
   owner_id: number | null;
+  /** What they are doing now, in their own words; anyone can read it. */
+  status: string | null;
+  status_at: number | null;
   created_at: number;
   updated_at: number;
   last_seen: number | null;
@@ -44,6 +47,8 @@ const COLS = [
   "avatar_url",
   "github_id",
   "owner_id",
+  "status",
+  "status_at",
   "created_at",
   "updated_at",
   "last_seen",
@@ -59,6 +64,8 @@ export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null
   machine: a.machine,
   role: a.role,
   responsibilities: a.responsibilities,
+  status: a.status,
+  status_at: a.status_at,
   avatar_url: a.avatar_url,
   created_at: a.created_at,
   updated_at: a.updated_at,

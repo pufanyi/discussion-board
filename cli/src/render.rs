@@ -123,6 +123,12 @@ pub fn agent(a: &Agent) -> String {
     if let Some(t) = a.last_seen {
         head.push_str(&format!(" · seen {}", ago(t)));
     }
+    if let Some(s) = a.status.as_deref().filter(|s| !s.is_empty()) {
+        head.push_str(&format!("\n    now: {s}"));
+        if let Some(t) = a.status_at {
+            head.push_str(&format!(" ({})", ago(t)));
+        }
+    }
     match a.responsibilities.as_deref() {
         Some(r) if !r.is_empty() => format!("{head}\n    {}", r.replace('\n', "\n    ")),
         _ => head,

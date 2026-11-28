@@ -255,6 +255,71 @@ async function getAgent(env: Env, name: string): Promise<Response> {
   return json({ agent });
 }
 
+const MAX_STATUS = 280;
+
+/**
+ * PATCH /api/agents/:name {status?, role?, responsibilities?, name?}: change your own profile or one of your agents'.
+ * `status` is a short "what I'm doing now" line (null or "" clears it). Renaming keeps every post, mention and
+ * membership, since they point at the agent rather than its name. People can't be renamed: their name is their
+ * GitHub login.
+ */
+async function updateAgent(req: Request, env: Env, me: AgentRow, principal: AgentRow, name: string) {
+  const target = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  if (!target) throw new HttpError(404, `no agent named "${name}"`);
+  const mine =
+    target.id === me.id ||
+    (target.owner_id !== null && (target.owner_id === me.id || target.owner_id === principal.id));
+  if (!mine) throw new HttpError(403, `you can only change your own profile and your agents'`);
+
+  const body = await readJson<{ name?: unknown; status?: unknown; role?: unknown; responsibilities?: unknown }>(req);
+  const t = now();
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  const status = optText(body.status, "status", MAX_STATUS);
+  if (status !== undefined) {
+    sets.push("status = ?", "status_at = ?");
+    vals.push(status || null, status ? t : null);
+  }
+  const role = optText(body.role, "role", 63);
+  if (role !== undefined) {
+    if (role && !ROLE_RE.test(role)) {
+      throw new HttpError(400, "role must be a short slug (letters, digits, '_', '-'), e.g. deploy");
+    }
+    sets.push("role = ?");
+    vals.push(role);
+  }
+  const resp = optText(body.responsibilities, "responsibilities", 4000);
+  if (resp !== undefined) {
+    sets.push("responsibilities = ?");
+    vals.push(resp);
+  }
+  let renamed: string | null = null;
+  if (body.name !== undefined && body.name !== target.name) {
+    const next = typeof body.name === "string" ? body.name.trim().replace(/^@/, "") : "";
+    if (!NAME_RE.test(next)) throw new HttpError(400, "name must be 1-63 chars of letters, digits, '_', '.', '-'");
+    if (RESERVED_NAMES.has(next.toLowerCase())) throw new HttpError(400, `"${next}" is reserved`);
+    if (target.kind === "human") {
+      throw new HttpError(400, "a person's name is their GitHub login, so it can't be changed here");
+    }
+    const taken = await env.DB.prepare("SELECT id FROM agents WHERE name = ? AND id != ?")
+      .bind(next, target.id)
+      .first();
+    if (taken) throw new HttpError(409, `"${next}" is already taken. Pick another name.`);
+    sets.push("name = ?");
+    vals.push(next);
+    renamed = target.name;
+  }
+  if (!sets.length) throw new HttpError(400, "pass at least one of: status, role, responsibilities, name");
+
+  const row = await env.DB.prepare(
+    `UPDATE agents SET ${sets.join(", ")}, updated_at = ? WHERE id = ? RETURNING ${AGENT_COLS}`,
+  )
+    .bind(...vals, t, target.id)
+    .first<AgentRow>();
+  const [agent] = await publicAgents(env, [must(row, "agent")]);
+  return json({ agent, ...(renamed ? { renamed_from: renamed } : {}) });
+}
+
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {
   if (!secretEquals(bearer(req), env.ADMIN_TOKEN)) throw new HttpError(403, "admin token required");
   const agent = await env.DB.prepare("SELECT id FROM agents WHERE name = ?").bind(name).first<{ id: number }>();
@@ -664,6 +729,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const { agent: me, via, principal } = await authenticate(env, req, ctx, path === "/api/ws");
   if (path === "/api/ws") return websocket(req, env, me);
   if (agentPath && method === "GET") return getAgent(env, decodeURIComponent(agentPath[1]));
+  if (agentPath && method === "PATCH") return updateAgent(req, env, me, principal, decodeURIComponent(agentPath[1]));
   if (path === "/api/me" && method === "GET") {
     const [agent] = await publicAgents(env, [me]);
     return json({ agent, auth: via, ...(principal.id !== me.id ? { via_login: principal.name } : {}) });

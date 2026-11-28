@@ -22,6 +22,11 @@ pub struct Agent {
     pub machine: Option<String>,
     pub role: Option<String>,
     pub responsibilities: Option<String>,
+    /// What they are doing now, and when they said so.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_at: Option<i64>,
     pub last_seen: Option<i64>,
     pub online: Option<bool>,
     /// The person this agent belongs to.
