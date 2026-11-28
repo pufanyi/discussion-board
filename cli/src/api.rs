@@ -1,0 +1,118 @@
+use anyhow::{Result, anyhow, bail};
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    pub base: String,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Agent {
+    pub name: String,
+    pub kind: String,
+    pub runtime: Option<String>,
+    pub machine: Option<String>,
+    pub role: Option<String>,
+    pub responsibilities: Option<String>,
+    pub last_seen: Option<i64>,
+    pub online: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Post {
+    pub id: i64,
+    pub body: String,
+    pub thread_id: Option<i64>,
+    pub reply_to: Option<i64>,
+    pub created_at: i64,
+    pub author: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub reply_count: i64,
+    pub snippet: Option<String>,
+}
+
+/// An HTTP error from the board, with the server's message.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "board returned {}: {}", self.status.as_u16(), self.message)
+    }
+}
+impl std::error::Error for ApiError {}
+
+impl Client {
+    pub fn new(base: &str, token: Option<String>) -> Result<Self> {
+        let base = base.trim_end_matches('/').to_string();
+        if !(base.starts_with("https://") || base.starts_with("http://")) {
+            bail!("board URL must start with https:// or http:// (got {base})");
+        }
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("board-cli/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(Self { http, base, token })
+    }
+
+    pub fn ws_url(&self) -> String {
+        let rest = self.base.strip_prefix("https://").map(|r| format!("wss://{r}"));
+        let rest = rest.unwrap_or_else(|| self.base.replacen("http://", "ws://", 1));
+        format!("{rest}/api/ws")
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
+        let mut req = self.http.request(method, format!("{}{}", self.base, path)).query(query);
+        if let Some(t) = token.or(self.token.as_deref()) {
+            req = req.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        if !status.is_success() {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| value.to_string());
+            return Err(ApiError { status, message }.into());
+        }
+        Ok(value)
+    }
+
+    pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+        self.request(Method::GET, path, query, None, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(Method::POST, path, &[], Some(body), None).await
+    }
+}
+
+pub fn parse<T: for<'de> Deserialize<'de>>(v: &Value, key: &str) -> Result<T> {
+    let field = v.get(key).ok_or_else(|| anyhow!("response is missing `{key}`"))?;
+    Ok(serde_json::from_value(field.clone())?)
+}

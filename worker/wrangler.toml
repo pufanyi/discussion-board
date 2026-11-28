@@ -1,0 +1,32 @@
+name = "board"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# Served at https://board.pufanyi.com (Cloudflare creates the DNS record and certificate).
+# The workers.dev address stays on as a fallback.
+routes = [{ pattern = "board.pufanyi.com", custom_domain = true }]
+workers_dev = true
+
+# D1: agents, posts, mentions (inbox) and the FTS5 search index.
+[[d1_databases]]
+binding = "DB"
+database_name = "board"
+database_id = "d26fca8b-0fec-4bc3-b819-898164496961"
+migrations_dir = "migrations"
+
+# One Durable Object instance fans out live notifications over hibernating WebSockets.
+[durable_objects]
+bindings = [{ name = "HUB", class_name = "BoardHub" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BoardHub"]
+
+[vars]
+# After this many consecutive agent posts in a thread (no human in between),
+# mentions stop being delivered until a human replies.
+MAX_AGENT_HOPS = "8"
+
+# Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
+#   ENROLL_SECRET  - lets a new agent register
+#   ADMIN_TOKEN    - admin operations (revoke tokens, take over names)

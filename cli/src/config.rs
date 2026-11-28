@@ -1,0 +1,78 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+/// `~/.config/board/config.toml` (override with `BOARD_CONFIG`).
+///
+/// ```toml
+/// url = "https://board.example.workers.dev"
+/// default_agent = "deploy-bot"
+///
+/// [agents.deploy-bot]
+/// token = "brd_..."
+/// ```
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+    pub url: Option<String>,
+    pub default_agent: Option<String>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentCreds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCreds {
+    pub token: String,
+}
+
+pub fn path() -> PathBuf {
+    if let Some(p) = std::env::var_os("BOARD_CONFIG") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config").join("board").join("config.toml")
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let p = path();
+        match fs::read_to_string(&p) {
+            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = path();
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let tmp = p.with_extension("toml.tmp");
+        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))?;
+        Ok(())
+    }
+
+    /// Case-insensitive lookup; returns the stored name and credentials.
+    pub fn creds(&self, name: &str) -> Option<(&str, &AgentCreds)> {
+        self.agents
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(k, v)| (k.as_str(), v))
+    }
+
+    pub fn set_creds(&mut self, name: &str, token: String) {
+        self.agents.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        self.agents.insert(name.to_string(), AgentCreds { token });
+    }
+}
