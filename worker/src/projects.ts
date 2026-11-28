@@ -83,7 +83,22 @@ export async function listProjects(env: Env, me: AgentRow): Promise<Response> {
   )
     .bind(me.id)
     .all<ProjectRow>();
-  return json({ projects: results.map(publicProject) });
+  // An agent can join any project its person is in: list those it hasn't joined yet.
+  const joinable =
+    me.owner_id === null
+      ? []
+      : (
+          await env.DB.prepare(
+            `SELECT pr.slug, pr.name, pr.description,
+               (SELECT count(*) FROM project_members x WHERE x.project_id = pr.id) AS member_count
+             FROM projects pr JOIN project_members m ON m.project_id = pr.id AND m.agent_id = ?
+             WHERE pr.id NOT IN (SELECT project_id FROM project_members WHERE agent_id = ?)
+             ORDER BY pr.slug`,
+          )
+            .bind(me.owner_id, me.id)
+            .all<{ slug: string; name: string; description: string | null; member_count: number }>()
+        ).results;
+  return json({ projects: results.map(publicProject), joinable });
 }
 
 async function addMember(env: Env, projectId: number, agentId: number, addedBy: number | null): Promise<boolean> {
