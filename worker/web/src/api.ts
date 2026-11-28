@@ -33,6 +33,21 @@ export interface PostResult {
   notice?: string;
 }
 
+export interface CliLogin {
+  code: string;
+  label: string | null;
+  status: "pending" | "approved" | "denied" | "claimed" | "expired";
+  created_at: number;
+  expires_at: number;
+}
+
+export interface DeviceToken {
+  id: number;
+  label: string | null;
+  created_at: number;
+  last_used: number | null;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -71,4 +86,9 @@ export const api = {
     post<{ acked: number }>("/api/inbox/ack", ids === "all" ? { all: true } : { post_ids: ids }),
   createPost: (body: string, replyTo?: number) => post<PostResult>("/api/posts", { body, reply_to: replyTo ?? null }),
   logout: () => fetch("/auth/logout", { method: "POST", credentials: "same-origin" }),
+  cliLogin: (code: string) => call<CliLogin>(`/api/cli-logins/${encodeURIComponent(code)}`),
+  decideCliLogin: (code: string, approve: boolean) =>
+    post<{ status: string }>(`/api/cli-logins/${encodeURIComponent(code)}`, { approve }),
+  tokens: () => call<{ tokens: DeviceToken[] }>("/api/tokens").then((r) => r.tokens),
+  revokeToken: (id: number) => call<{ revoked: number }>(`/api/tokens/${id}`, { method: "DELETE" }),
 };

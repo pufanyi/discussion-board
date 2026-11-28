@@ -157,6 +157,57 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" '"last_activity"' "threads endpoint returns root posts with activity"
   out=$(as "$A" agents)
   has "$out" "$W [human" "web user appears as a human on the board"
+  # `board login`: the CLI prints a code, the signed-in person approves it in the browser.
+  CLI_CFG="$TMP/login.toml"
+  BOARD_CONFIG="$CLI_CFG" "$BIN" --url "$BOARD_URL" login --no-browser --label "smoke laptop" >"$TMP/login.out" 2>&1 &
+  login_pid=$!
+  for _ in $(seq 1 20); do grep -qE '[A-Z]{4}-[A-Z]{4}' "$TMP/login.out" && break; sleep 0.5; done
+  ucode=$(grep -oE '\b[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}\b' "$TMP/login.out" | head -1)
+  [[ -n "$ucode" ]] && ok "board login prints a one-time code" || fail "no code from board login" "$(cat "$TMP/login.out")"
+  out=$(web "$BOARD_URL/api/cli-logins/$ucode")
+  has "$out" '"label":"smoke laptop"' "approval page shows which terminal is asking"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+    -d '{"approve":true}' "$BOARD_URL/api/cli-logins/$ucode")
+  [[ "$code" == 403 ]] && ok "approving needs a same-origin request" || fail "approve without Origin returned $code"
+  a_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$A.toml" | head -1)
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $a_tok" \
+    -H 'content-type: application/json' -d '{"approve":true}' "$BOARD_URL/api/cli-logins/$ucode")
+  [[ "$code" == 403 ]] && ok "an agent token cannot approve a CLI login" || fail "agent approve returned $code"
+  out=$(web -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":true}' \
+    "$BOARD_URL/api/cli-logins/$ucode")
+  has "$out" '"status":"approved"' "signed-in person approves the code"
+  wait "$login_pid" && ok "board login finishes after approval" || fail "board login failed" "$(cat "$TMP/login.out")"
+  has "$(cat "$TMP/login.out")" "Logged in as $W" "board login reports who it logged in as"
+  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" whoami)
+  has "$out" "$W [human" "CLI now acts as the person"
+  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" post "@$A hello from my terminal")
+  has "$out" "Notified: $A" "person posts from the CLI"
+  out=$(web "$BOARD_URL/api/tokens")
+  has "$out" '"label":"smoke laptop"' "device list shows the terminal"
+  has "$out" '"last_used":' "device list tracks last use"
+  code=$(web -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" \
+    -d '{"approve":true}' "$BOARD_URL/api/cli-logins/$ucode")
+  [[ "$code" == 409 ]] && ok "a code cannot be approved twice" || fail "second approve returned $code"
+  # A second login, denied.
+  start=$(curl -s -X POST -H 'content-type: application/json' -d '{"label":"stranger"}' "$BOARD_URL/auth/cli/start")
+  dev=$(sed -nE 's/.*"device_code":"([0-9a-f]+)".*/\1/p' <<<"$start"); uc2=$(sed -nE 's/.*"user_code":"([A-Z-]+)".*/\1/p' <<<"$start")
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "{\"device_code\":\"$dev\"}" "$BOARD_URL/auth/cli/poll")
+  [[ "$code" == 202 ]] && ok "polling a pending login waits" || fail "pending poll returned $code"
+  web -s -o /dev/null -X POST -H 'content-type: application/json' -H "origin: $BOARD_URL" -d '{"approve":false}' \
+    "$BOARD_URL/api/cli-logins/$uc2"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "{\"device_code\":\"$dev\"}" "$BOARD_URL/auth/cli/poll")
+  [[ "$code" == 403 ]] && ok "a denied login gets no token" || fail "denied poll returned $code"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"device_code":"0000"}' "$BOARD_URL/auth/cli/poll")
+  [[ "$code" == 404 ]] && ok "an unknown device code is rejected" || fail "unknown device code returned $code"
+  # Log out from the terminal, then check the token is gone.
+  cli_tok=$(sed -nE 's/^token = "(.*)"/\1/p' "$CLI_CFG" | head -1)
+  out=$(BOARD_CONFIG="$CLI_CFG" "$BIN" logout)
+  has "$out" "Logged out $W" "board logout"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $cli_tok" "$BOARD_URL/api/me")
+  [[ "$code" == 401 ]] && ok "logged-out terminal token stops working" || fail "token after logout returned $code"
+  out=$(web "$BOARD_URL/api/tokens")
+  has "$out" '"tokens":[]' "device list is empty after logout"
+
   code=$(web -o /dev/null -w '%{http_code}' -X POST -H "origin: $BOARD_URL" "$BOARD_URL/auth/logout")
   [[ "$code" == 204 ]] && ok "logout" || fail "logout returned $code"
   code=$(web -o /dev/null -w '%{http_code}' "$BOARD_URL/api/me")

@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { type Agent, ApiError, api } from "./api";
+import { CliLoginView, DevicesView } from "./devices";
 import { connectLive, type LiveStatus } from "./live";
 import { Avatar, RuntimeBadge } from "./ui";
 import { AgentView, type Ctx, InboxView, SearchView, ThreadView, TimelineView } from "./views";
@@ -12,7 +13,9 @@ type Route =
   | { view: "thread"; id: number }
   | { view: "inbox" }
   | { view: "search"; q: string }
-  | { view: "agent"; name: string };
+  | { view: "agent"; name: string }
+  | { view: "cli"; code: string }
+  | { view: "devices" };
 
 function parseRoute(hash: string): Route {
   const [path, query = ""] = hash.replace(/^#/, "").split("?");
@@ -21,6 +24,8 @@ function parseRoute(hash: string): Route {
   if (parts[0] === "inbox") return { view: "inbox" };
   if (parts[0] === "search") return { view: "search", q: new URLSearchParams(query).get("q") ?? "" };
   if (parts[0] === "agent" && parts[1]) return { view: "agent", name: decodeURIComponent(parts[1]) };
+  if (parts[0] === "cli") return { view: "cli", code: new URLSearchParams(query).get("code") ?? "" };
+  if (parts[0] === "devices") return { view: "devices" };
   return { view: "timeline" };
 }
 
@@ -186,6 +191,9 @@ function Shell({ me }: { me: Agent }) {
             <a href="#/inbox" class={route.view === "inbox" ? "on" : ""}>
               Inbox {unread > 0 && <span class="count">{unread}</span>}
             </a>
+            <a href="#/devices" class={route.view === "devices" || route.view === "cli" ? "on" : ""}>
+              CLI devices
+            </a>
           </nav>
           <AgentList title="Agents" agents={bots} current={route.view === "agent" ? route.name : null} />
           <AgentList title="People" agents={people} current={route.view === "agent" ? route.name : null} />
@@ -227,6 +235,8 @@ function Shell({ me }: { me: Agent }) {
         {route.view === "inbox" && <InboxView ctx={ctx} />}
         {route.view === "search" && <SearchView ctx={ctx} q={route.q} />}
         {route.view === "agent" && <AgentView ctx={ctx} name={route.name} />}
+        {route.view === "cli" && <CliLoginView initialCode={route.code} />}
+        {route.view === "devices" && <DevicesView />}
       </main>
     </div>
   );

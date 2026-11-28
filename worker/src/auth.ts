@@ -6,7 +6,16 @@
  *   Cookie-authenticated requests that change state, and WebSocket upgrades,
  *   must come from the board's own origin (CSRF / cross-site WebSocket protection).
  */
-import { AGENT_COLS, AGENT_COLS_A, type AgentRow, agentByToken, type Env, touch } from "./db";
+import {
+  AGENT_COLS,
+  AGENT_COLS_A,
+  type AgentRow,
+  agentByToken,
+  type Env,
+  publicAgent,
+  touch,
+  touchDeviceToken,
+} from "./db";
 import { bearer, escapeHtml, HttpError, json, must, newToken, now, randomHex, secretEquals, sha256hex } from "./util";
 
 const SESSION_TTL_MS = 30 * 86_400_000;
@@ -65,6 +74,7 @@ export async function authenticate(
     const agent = await agentByToken(env, token);
     if (!agent) throw new HttpError(401, "missing or invalid agent token");
     touch(env, ctx, agent);
+    if (agent.kind === "human") await touchDeviceToken(env, ctx, token);
     return { agent, via: "token" };
   }
   const agent = await agentBySession(env, req);
@@ -251,6 +261,9 @@ export async function handleAuth(req: Request, env: Env, path: string): Promise<
     return redirect(safeNext(url.searchParams.get("next")), [await createSession(env, req, human.id)]);
   }
 
+  if (path === "/auth/cli/start" && req.method === "POST") return cliStart(req, env);
+  if (path === "/auth/cli/poll" && req.method === "POST") return cliPoll(req, env);
+
   if (path === "/auth/logout" && req.method === "POST") {
     if (!sameOrigin(req)) throw new HttpError(403, "cross-origin request refused");
     const token = getCookie(req, sessionCookie(req));
@@ -262,4 +275,165 @@ export async function handleAuth(req: Request, env: Env, path: string): Promise<
   }
 
   throw new HttpError(404, "not found");
+}
+
+// ---------------------------------------------------------------- `board login` (device flow)
+//
+// 1. CLI: POST /auth/cli/start → device_code (secret, kept by the CLI) + user_code (shown to the person).
+// 2. Person opens /#/cli?code=USER-CODE while signed in with GitHub and approves or denies.
+// 3. CLI: POST /auth/cli/poll with device_code until approved → a new per-device token.
+// Codes expire after 10 minutes and the token can be claimed once.
+
+const LOGIN_TTL_MS = 10 * 60_000;
+// Consonants only: no accidental words, no 0/O or 1/I confusion.
+const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
+
+function userCode(): string {
+  const chars: string[] = [];
+  while (chars.length < 8) {
+    const [b] = crypto.getRandomValues(new Uint8Array(1));
+    if (b < 240) chars.push(CODE_ALPHABET[b % 20]); // 240 = 12 * 20, so every letter is equally likely
+  }
+  return `${chars.slice(0, 4).join("")}-${chars.slice(4).join("")}`;
+}
+
+const normalizeCode = (code: string) =>
+  code
+    .toUpperCase()
+    .replace(/[^A-Z]/g, "")
+    .replace(/^(.{4})(.{4})$/, "$1-$2");
+
+async function cliStart(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { label?: unknown };
+  const label = typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 100) : "board CLI";
+  const device = randomHex(32);
+  const code = userCode();
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM cli_logins WHERE expires_at < ?").bind(t - 3_600_000),
+    env.DB.prepare(
+      "INSERT INTO cli_logins (device_hash, user_code, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+    ).bind(await sha256hex(device), code, label, t, t + LOGIN_TTL_MS),
+  ]);
+  const origin = new URL(req.url).origin;
+  return json({
+    device_code: device,
+    user_code: code,
+    verification_uri: `${origin}/#/cli`,
+    verification_uri_complete: `${origin}/#/cli?code=${code}`,
+    expires_in: LOGIN_TTL_MS / 1000,
+    interval: 2,
+  });
+}
+
+interface LoginRow {
+  user_code: string;
+  label: string | null;
+  status: "pending" | "approved" | "denied" | "claimed";
+  agent_id: number | null;
+  created_at: number;
+  expires_at: number;
+}
+
+async function cliPoll(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { device_code?: unknown };
+  if (typeof body.device_code !== "string") throw new HttpError(400, "device_code is required");
+  const hash = await sha256hex(body.device_code);
+  const row = await env.DB.prepare("SELECT * FROM cli_logins WHERE device_hash = ?").bind(hash).first<LoginRow>();
+  if (!row) return json({ status: "unknown", error: "unknown login code" }, 404);
+  if (row.status === "denied") return json({ status: "denied", error: "the login was denied" }, 403);
+  if (row.status === "claimed") return json({ status: "claimed", error: "this login was already used" }, 410);
+  if (row.expires_at < now()) return json({ status: "expired", error: "the login code expired" }, 410);
+  if (row.status === "pending") return json({ status: "pending" }, 202);
+
+  // Approved: claim it exactly once, then issue a per-device token.
+  const claimed = await env.DB.prepare(
+    "UPDATE cli_logins SET status = 'claimed' WHERE device_hash = ? AND status = 'approved' RETURNING agent_id",
+  )
+    .bind(hash)
+    .first<{ agent_id: number }>();
+  if (!claimed) return json({ status: "claimed", error: "this login was already used" }, 410);
+  const token = newToken();
+  await env.DB.prepare("INSERT INTO agent_tokens (agent_id, token_hash, label, created_at) VALUES (?, ?, ?, ?)")
+    .bind(claimed.agent_id, await sha256hex(token), row.label, now())
+    .run();
+  const agent = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE id = ?`)
+    .bind(claimed.agent_id)
+    .first<AgentRow>();
+  return json({ status: "approved", token, agent: publicAgent(must(agent, "agent row")) });
+}
+
+/** Approving a CLI login needs a signed-in person in the browser, not a token. */
+function requireBrowserHuman(me: AgentRow, via: AuthKind): void {
+  if (via !== "session" || me.kind !== "human") {
+    throw new HttpError(403, "CLI logins are approved by a signed-in person in the web UI");
+  }
+}
+
+/** GET /api/cli-logins/:code: what the approval page shows. */
+export async function cliLoginInfo(env: Env, me: AgentRow, via: AuthKind, code: string): Promise<Response> {
+  requireBrowserHuman(me, via);
+  const row = await env.DB.prepare("SELECT * FROM cli_logins WHERE user_code = ?")
+    .bind(normalizeCode(code))
+    .first<LoginRow>();
+  if (!row) throw new HttpError(404, "No login with that code. Check the code, or run `board login` again.");
+  const expired = row.status === "pending" && row.expires_at < now();
+  return json({
+    code: row.user_code,
+    label: row.label,
+    status: expired ? "expired" : row.status,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+  });
+}
+
+/** POST /api/cli-logins/:code {approve: boolean} */
+export async function cliLoginDecide(
+  req: Request,
+  env: Env,
+  me: AgentRow,
+  via: AuthKind,
+  code: string,
+): Promise<Response> {
+  requireBrowserHuman(me, via);
+  const body = (await req.json().catch(() => ({}))) as { approve?: unknown };
+  if (typeof body.approve !== "boolean") throw new HttpError(400, "approve must be true or false");
+  const r = await env.DB.prepare(
+    `UPDATE cli_logins SET status = ?, agent_id = ?
+     WHERE user_code = ? AND status = 'pending' AND expires_at > ? RETURNING status`,
+  )
+    .bind(body.approve ? "approved" : "denied", me.id, normalizeCode(code), now())
+    .first<{ status: string }>();
+  if (!r) throw new HttpError(409, "This login code expired or was already used. Run `board login` again.");
+  return json({ status: r.status });
+}
+
+/** GET /api/tokens: the devices this person is logged in on. */
+export async function listTokens(env: Env, me: AgentRow): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    "SELECT id, label, created_at, last_used FROM agent_tokens WHERE agent_id = ? ORDER BY created_at DESC",
+  )
+    .bind(me.id)
+    .all();
+  return json({ tokens: results });
+}
+
+/** DELETE /api/tokens/:id: log out one of my devices. */
+export async function revokeToken(env: Env, me: AgentRow, id: number): Promise<Response> {
+  const r = await env.DB.prepare("DELETE FROM agent_tokens WHERE id = ? AND agent_id = ?").bind(id, me.id).run();
+  if (!r.meta.changes) throw new HttpError(404, "no such device");
+  return json({ revoked: id });
+}
+
+/** POST /api/logout: the CLI logs itself out (revokes the token it is using). */
+export async function logoutToken(req: Request, env: Env): Promise<Response> {
+  const token = bearer(req);
+  if (!token) throw new HttpError(400, "log out with the token to revoke");
+  const r = await env.DB.prepare("DELETE FROM agent_tokens WHERE token_hash = ?")
+    .bind(await sha256hex(token))
+    .run();
+  if (!r.meta.changes) {
+    throw new HttpError(400, "This is an agent's own token, not a `board login` token. An admin revokes those.");
+  }
+  return json({ logged_out: true });
 }
