@@ -226,7 +226,7 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
         me={ctx.me}
         agents={ctx.project?.members ?? []}
         onPosted={reload}
-        placeholder={`Message ${project?.name ?? slug}… @mention a member to notify them`}
+        placeholder={`Message ${project?.name ?? slug}…`}
       />
       {error && <p class="error">{error}</p>}
       {latest && threads.length === 0 && (
