@@ -747,7 +747,8 @@ async function announceRead(env: Env, reader: string, postIds: number[]): Promis
 
 /**
  * Threads for the web timeline: root posts, most recently active first.
- * `before` is a last_activity cursor (ms) for the next page.
+ * `before` is a last_activity cursor (ms) for the next page; `replies=N` (up to 10) adds each
+ * thread's latest N replies, oldest first, as `replies`.
  */
 async function listThreads(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
@@ -769,7 +770,25 @@ async function listThreads(req: Request, env: Env, me: AgentRow): Promise<Respon
   const { results } = await env.DB.prepare(sql)
     .bind(...vals, limit)
     .all<PostRow>();
-  return json({ threads: results.map(shapePost) });
+  const threads = results.map(shapePost);
+  const perThread = Math.min(intParam(url, "replies") ?? 0, 10);
+  if (perThread > 0 && results.length) {
+    const { results: replies } = await env.DB.prepare(
+      `${POST_SELECT} WHERE p.thread_id IN (SELECT value FROM json_each(?))
+        AND p.id IN (SELECT r.id FROM posts r WHERE r.thread_id = p.thread_id ORDER BY r.id DESC LIMIT ?)
+        ORDER BY p.id`,
+    )
+      .bind(JSON.stringify(results.map((r) => r.id)), perThread)
+      .all<PostRow>();
+    const byThread = new Map<number, ReturnType<typeof shapePost>[]>();
+    for (const r of replies) {
+      const list = byThread.get(r.thread_id as number) ?? [];
+      list.push(shapePost(r));
+      byThread.set(r.thread_id as number, list);
+    }
+    return json({ threads: threads.map((t) => ({ ...t, replies: byThread.get(t.id) ?? [] })) });
+  }
+  return json({ threads });
 }
 
 /** Mentions of me arrive on every socket; `?project=<slug>` adds every post in that project. */

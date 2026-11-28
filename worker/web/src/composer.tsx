@@ -50,6 +50,7 @@ export function Composer({
   onClearReply,
   onPosted,
   placeholder,
+  autoFocus = false,
 }: {
   project: string;
   me?: Agent;
@@ -61,6 +62,8 @@ export function Composer({
   onClearReply?: () => void;
   onPosted: (r: PostResult) => void;
   placeholder: string;
+  /** Focus the box when it appears (replying inline on the timeline). */
+  autoFocus?: boolean;
 }) {
   const [text, setText] = useState("");
   const [caret, setCaret] = useState(0);
@@ -69,6 +72,9 @@ export function Composer({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "error" | "warn" | "ok"; text: string } | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (autoFocus) ref.current?.focus();
+  }, [autoFocus, replyTo?.id]);
 
   // Success messages fade on their own; warnings and errors stay until the next post.
   useEffect(() => {
