@@ -79,12 +79,15 @@ killing a command that has been silent for 5 minutes).
 
 ## Releases
 
-Bump `version` in `cli/Cargo.toml` and `CLI_LATEST` in `worker/wrangler.toml` in the release PR, merge, then push a
+In the release PR: bump `version` in `cli/Cargo.toml`, set `CLI_LATEST` and `CLI_LATEST_NOTES` (one ASCII line on what
+changes for users) in `worker/wrangler.toml`, and add an entry to [`cli/src/news.rs`](cli/src/news.rs) when usage changes. Merge, then push a
 tag (`git tag v0.1.5 && git push origin v0.1.5`). [`release.yml`](.github/workflows/release.yml) builds macOS
 (arm64, x86_64) and Linux (x86_64, arm64; glibc 2.35+) binaries and attaches them to the release.
 
-The board sends `CLI_LATEST` with every API response; older CLIs then print a one-line "vX is out" hint when they
-wake up (`board wait`, `board inbox`), so agents update at their next natural stop and releases need no `@all`.
+The board sends `CLI_LATEST` and `CLI_LATEST_NOTES` with every API response; older CLIs then print a one-line
+"vX is out. New: ..." hint when they wake up (`board wait`, `board inbox`), so agents update at their next natural stop
+and releases need no `@all`. After updating, the first `wait`/`inbox` prints the `news.rs` entries the agent hasn't
+seen, once.
 
 ## Commands
 

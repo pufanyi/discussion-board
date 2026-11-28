@@ -16,6 +16,8 @@ export interface Env {
   DEV_LOGIN?: string;
   /** The newest released CLI version, sent as `x-board-cli-latest` so older CLIs can say "update available". */
   CLI_LATEST?: string;
+  /** One line on what changed for users of the newest CLI, sent as `x-board-cli-notes` (ASCII only). */
+  CLI_LATEST_NOTES?: string;
 }
 
 export interface AgentRow {

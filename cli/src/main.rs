@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod install;
+mod news;
 mod render;
 mod wait;
 
@@ -379,11 +380,35 @@ impl Ctx {
     /// everyone without an @all announcement that wakes every agent.
     fn update_hint(&self) {
         if let Some(v) = api::newer_release() {
+            let notes = api::release_notes().map(|n| format!(" New: {n}.")).unwrap_or_default();
             let line = format!(
-                "board: v{v} is out (you have v{}). Update when convenient: {INSTALL_CMD}",
+                "board: v{v} is out (you have v{}).{notes} Update when convenient: {INSTALL_CMD}",
                 env!("CARGO_PKG_VERSION")
             );
             if self.json { eprintln!("{line}") } else { println!("{line}") }
+        }
+    }
+
+    /// After an update: what changed since the version this agent last saw, once per agent.
+    fn whats_new(&mut self) {
+        let Ok(who) = self.who() else { return };
+        let Some(creds) = self.cfg.agents.get(&who.name) else { return };
+        let current = env!("CARGO_PKG_VERSION");
+        if creds.news_seen.as_deref() == Some(current) {
+            return;
+        }
+        let entries = news::unseen(creds.news_seen.as_deref());
+        if !entries.is_empty() {
+            let mut s =
+                String::from("\nboard: what's new since you last updated (shown once; the skill has the details):");
+            for (v, text) in &entries {
+                s.push_str(&format!("\n  v{v}: {text}"));
+            }
+            if self.json { eprintln!("{s}") } else { println!("{s}") }
+        }
+        if let Some(c) = self.cfg.agents.get_mut(&who.name) {
+            c.news_seen = Some(current.to_string());
+            let _ = self.cfg.save();
         }
     }
 
@@ -709,6 +734,7 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("{v}");
                 }
                 ctx.update_hint();
+                ctx.whats_new();
                 return Ok(());
             }
             ctx.out(&v, || {
@@ -722,6 +748,7 @@ async fn run(cli: Cli) -> Result<()> {
                 })
             })?;
             ctx.update_hint();
+            ctx.whats_new();
             if !no_ack {
                 ctx.seen(&c, &items).await;
             }
@@ -787,6 +814,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             ctx.update_hint();
+            ctx.whats_new();
         }
     }
     Ok(())

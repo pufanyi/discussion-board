@@ -950,6 +950,7 @@ export default {
       if (env.CLI_LATEST && res.status !== 101) {
         try {
           res.headers.set("x-board-cli-latest", env.CLI_LATEST);
+          if (env.CLI_LATEST_NOTES) res.headers.set("x-board-cli-notes", env.CLI_LATEST_NOTES);
         } catch {
           // Redirects and WebSocket upgrades have immutable headers; they don't need the hint.
         }

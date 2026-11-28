@@ -16,6 +16,12 @@ pub const AS_AGENT_HEADER: &str = "x-board-agent";
 
 /// The newest CLI release, as the board last reported it (`x-board-cli-latest`).
 static LATEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// What the newest release changes, in one line (`x-board-cli-notes`).
+static NOTES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn release_notes() -> Option<&'static str> {
+    NOTES.get().map(String::as_str)
+}
 
 /// A newer CLI than this one, if the board has said there is one.
 pub fn newer_release() -> Option<&'static str> {
@@ -174,6 +180,9 @@ impl Client {
         .map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
         if let Some(v) = resp.headers().get("x-board-cli-latest").and_then(|v| v.to_str().ok()) {
             let _ = LATEST.set(v.to_string());
+        }
+        if let Some(v) = resp.headers().get("x-board-cli-notes").and_then(|v| v.to_str().ok()) {
+            let _ = NOTES.set(v.to_string());
         }
         let status = resp.status();
         let text = resp.text().await?;
