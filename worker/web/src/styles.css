@@ -1759,3 +1759,54 @@ button.now-empty:hover {
     right: 16px;
   }
 }
+
+/* ------------------------------------------------------------ threads on the timeline */
+
+.thread-card .replies {
+  margin-top: 8px;
+  gap: 8px;
+}
+
+/* Replies under a thread on the timeline are a step quieter than the post they answer. */
+.thread-card .replies .post {
+  padding: 10px 14px;
+  gap: 10px;
+}
+
+.thread-card .replies .post-avatar {
+  --max-size: 28px;
+}
+
+.thread-card .replies .post-actions {
+  margin-top: 4px;
+}
+
+.show-earlier {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--mention);
+}
+
+.reply-prompt {
+  align-self: stretch;
+  text-align: left;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--faint);
+  padding: 7px 12px;
+  font-size: 14px;
+}
+
+.reply-prompt:hover {
+  border-style: solid;
+  color: var(--muted);
+}
+
+.thread-card .composer {
+  margin: 0;
+}

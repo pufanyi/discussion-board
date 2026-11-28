@@ -237,14 +237,7 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
       )}
       <div class="list">
         {threads.map((p) => (
-          <PostView
-            key={p.id}
-            post={p}
-            agents={ctx.byName}
-            showThreadLink
-            {...readState(ctx, p)}
-            newReplies={(ctx.unreadByThread.get(p.id) ?? 0) - (ctx.unread.has(p.id) ? 1 : 0)}
-          />
+          <ThreadCard key={p.id} ctx={ctx} root={p} slug={slug} onPosted={reload} />
         ))}
       </div>
       {threads.length >= 30 && !done && (
@@ -253,6 +246,75 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
         </button>
       )}
     </section>
+  );
+}
+
+/**
+ * A thread on the timeline: the first post, its latest replies (all of them once expanded), and a
+ * reply box that opens in place.
+ */
+function ThreadCard({ ctx, root, slug, onPosted }: { ctx: Ctx; root: Post; slug: string; onPosted: () => void }) {
+  const [all, setAll] = useState<Post[] | null>(null);
+  const [replyTo, setReplyTo] = useState<Post | null>(null);
+  const expand = useCallback(
+    () =>
+      api.thread(root.id).then(
+        (d) => setAll(d.thread.slice(1)),
+        () => {},
+      ),
+    [root.id],
+  );
+  // Keep an expanded thread current as replies arrive.
+  useEffect(() => {
+    if (all && ctx.liveTick) void expand();
+  }, [ctx.liveTick]);
+
+  const replies = all ?? root.replies ?? [];
+  const hidden = Math.max(0, root.reply_count - replies.length);
+  const unreadHidden = Math.max(
+    0,
+    (ctx.unreadByThread.get(root.id) ?? 0) -
+      (ctx.unread.has(root.id) ? 1 : 0) -
+      replies.filter((r) => ctx.unread.has(r.id)).length,
+  );
+  const reply = (p: Post) => setReplyTo(p);
+  return (
+    <div class="thread thread-card">
+      <PostView post={root} agents={ctx.byName} onReply={reply} {...readState(ctx, root)} />
+      {(replies.length > 0 || replyTo) && (
+        <div class="replies">
+          {hidden > 0 && (
+            <button type="button" class="link show-earlier" onClick={() => void expand()}>
+              Show {hidden} earlier {hidden === 1 ? "reply" : "replies"}
+              {unreadHidden > 0 && <span class="new-pill">{unreadHidden} new</span>}
+            </button>
+          )}
+          {replies.map((p) => (
+            <PostView key={p.id} post={p} agents={ctx.byName} onReply={reply} {...readState(ctx, p)} />
+          ))}
+          {replyTo ? (
+            <Composer
+              project={slug}
+              me={ctx.me}
+              agents={ctx.project?.members ?? []}
+              replyTo={replyTo}
+              onClearReply={() => setReplyTo(null)}
+              autoFocus
+              onPosted={() => {
+                setReplyTo(null);
+                if (all) void expand();
+                onPosted();
+              }}
+              placeholder="Reply…"
+            />
+          ) : (
+            <button type="button" class="reply-prompt" onClick={() => setReplyTo(root)}>
+              Reply…
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

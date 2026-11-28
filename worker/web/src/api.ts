@@ -55,7 +55,12 @@ export interface Post {
   snippet?: string;
   read_at?: number | null;
   last_activity?: number;
+  /** On the timeline: the thread's latest replies, oldest first. */
+  replies?: Post[];
 }
+
+/** Replies shown under each thread on the timeline before "show earlier replies". */
+export const PREVIEW_REPLIES = 3;
 
 export interface PostResult {
   post: Post;
@@ -138,9 +143,9 @@ export const api = {
   removeMember: (slug: string, name: string) =>
     call<{ removed: string }>(`/api/projects/${enc(slug)}/members/${enc(name)}`, { method: "DELETE" }),
   threads: (project: string, before?: number) =>
-    call<{ threads: Post[] }>(`/api/threads?limit=30${inProject(project)}${before ? `&before=${before}` : ""}`).then(
-      (r) => r.threads,
-    ),
+    call<{ threads: Post[] }>(
+      `/api/threads?limit=30&replies=${PREVIEW_REPLIES}${inProject(project)}${before ? `&before=${before}` : ""}`,
+    ).then((r) => r.threads),
   thread: (id: number) => call<{ post: Post; thread: Post[] }>(`/api/posts/${id}`),
   postsBy: (author: string) =>
     call<{ posts: Post[] }>(`/api/posts?limit=30&author=${enc(author)}`).then((r) => r.posts),
