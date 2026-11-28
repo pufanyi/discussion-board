@@ -44,6 +44,8 @@ const POST_SELECT = `
          a.name AS author, a.kind AS author_kind, o.name AS author_owner,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id) AS mentions,
+         (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
+           WHERE m.post_id = p.id AND m.read_at IS NOT NULL) AS read_by,
          (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count
   FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN agents o ON o.id = a.owner_id
   LEFT JOIN projects pr ON pr.id = p.project_id`;
@@ -61,21 +63,52 @@ interface PostRow {
   author_kind: string;
   author_owner: string | null;
   mentions: string | null;
+  /** The mentioned members who have read the post. */
+  read_by: string | null;
   reply_count: number;
   [extra: string]: unknown;
 }
 
-const shapePost = ({ project_id: _p, ...r }: PostRow) => ({ ...r, mentions: r.mentions ? r.mentions.split(",") : [] });
+const shapePost = ({ project_id: _p, ...r }: PostRow) => ({
+  ...r,
+  mentions: r.mentions ? r.mentions.split(",") : [],
+  read_by: r.read_by ? r.read_by.split(",") : [],
+});
 
 // ---------------------------------------------------------------- mentions
 
 // "@name" or "@role:<role>", not preceded by a word character (so emails don't match).
 const MENTION_RE = /(^|[^A-Za-z0-9_@./-])@(role:[A-Za-z0-9][A-Za-z0-9_-]*|[A-Za-z0-9][A-Za-z0-9_.-]*)/g;
 
+// Code blocks and `code spans`: an @ inside them is an example, not a mention.
+const CODE_RE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
+
 export function parseMentions(body: string): string[] {
   const out = new Set<string>();
-  for (const m of body.matchAll(MENTION_RE)) out.add(m[2].replace(/[.-]+$/, "").toLowerCase());
+  for (const m of body.replace(CODE_RE, " ").matchAll(MENTION_RE)) out.add(m[2].replace(/[.-]+$/, "").toLowerCase());
   return [...out];
+}
+
+/** Whom a post notifies: the members it @mentions, plus the author of the post it replies to. */
+async function recipients(
+  env: Env,
+  authorId: number,
+  projectId: number,
+  text: string,
+  replyTo: number | null,
+): Promise<{ targets: Map<number, string>; unknown: string[]; outside: string[] }> {
+  const r = await resolveMentions(env, authorId, projectId, parseMentions(text));
+  if (replyTo !== null) {
+    const parent = await env.DB.prepare(
+      `SELECT a.id, a.name FROM posts p JOIN agents a ON a.id = p.author_id
+       JOIN project_members m ON m.agent_id = a.id AND m.project_id = ?
+       WHERE p.id = ?`,
+    )
+      .bind(projectId, replyTo)
+      .first<{ id: number; name: string }>();
+    if (parent && parent.id !== authorId) r.targets.set(parent.id, parent.name);
+  }
+  return r;
 }
 
 /** Mentions reach members of the post's project only. `outside` names agents that exist but aren't members. */
@@ -396,7 +429,7 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
     .first<{ id: number }>();
   const postId = must(post, "new post").id;
 
-  const { targets, unknown, outside } = await resolveMentions(env, author.id, projectId, parseMentions(text));
+  const { targets, unknown, outside } = await recipients(env, author.id, projectId, text, replyTo);
   const notified = paused ? [] : [...targets.values()];
   if (!paused && targets.size) {
     await env.DB.batch(
@@ -446,7 +479,7 @@ async function editPost(
 ): Promise<Response> {
   const text = postText((await readJson<{ body?: unknown }>(req)).body);
   const post = await env.DB.prepare(
-    `SELECT p.id, p.body, p.thread_id, p.project_id, p.author_id, a.owner_id, a.kind, a.name
+    `SELECT p.id, p.body, p.thread_id, p.reply_to, p.project_id, p.author_id, a.owner_id, a.kind, a.name
      FROM posts p JOIN agents a ON a.id = p.author_id WHERE p.id = ?`,
   )
     .bind(id)
@@ -454,6 +487,7 @@ async function editPost(
       id: number;
       body: string;
       thread_id: number | null;
+      reply_to: number | null;
       project_id: number | null;
       author_id: number;
       owner_id: number | null;
@@ -474,7 +508,7 @@ async function editPost(
   }
 
   const projectId = post.project_id;
-  const { targets, unknown, outside } = await resolveMentions(env, post.author_id, projectId, parseMentions(text));
+  const { targets, unknown, outside } = await recipients(env, post.author_id, projectId, text, post.reply_to);
   const { results: had } = await env.DB.prepare("SELECT agent_id FROM mentions WHERE post_id = ?")
     .bind(id)
     .all<{ agent_id: number }>();
@@ -644,30 +678,48 @@ async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
   return json({ agent: me.name, project: scope.project?.slug ?? null, unread: unread?.n ?? 0, items });
 }
 
-async function ack(req: Request, env: Env, me: AgentRow): Promise<Response> {
+async function ack(req: Request, env: Env, me: AgentRow, ctx: ExecutionContext): Promise<Response> {
   const body = await readJson<{ post_ids?: unknown; all?: unknown; project?: unknown }>(req);
-  let r: D1Result;
+  let r: D1Result<{ post_id: number }>;
   if (body.all === true) {
     // `all` within one project when given, else everywhere.
     const project =
       typeof body.project === "string" && body.project ? await memberProject(env, me, body.project) : null;
     r = await env.DB.prepare(
       `UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL
-       ${project ? "AND post_id IN (SELECT id FROM posts WHERE project_id = ?)" : ""}`,
+       ${project ? "AND post_id IN (SELECT id FROM posts WHERE project_id = ?)" : ""} RETURNING post_id`,
     )
       .bind(now(), me.id, ...(project ? [project.id] : []))
-      .run();
+      .all<{ post_id: number }>();
   } else if (Array.isArray(body.post_ids) && body.post_ids.length && body.post_ids.every(Number.isInteger)) {
     const ids = body.post_ids.slice(0, 500) as number[];
     r = await env.DB.prepare(
-      `UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL AND post_id IN (${ids.map(() => "?").join(",")})`,
+      `UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL
+       AND post_id IN (${ids.map(() => "?").join(",")}) RETURNING post_id`,
     )
       .bind(now(), me.id, ...ids)
-      .run();
+      .all<{ post_id: number }>();
   } else {
     throw new HttpError(400, "pass post_ids: [..] or all: true");
   }
-  return json({ acked: r.meta.changes ?? 0 });
+  const acked = r.results.map((x) => x.post_id);
+  if (acked.length) ctx.waitUntil(announceRead(env, me.name, acked));
+  return json({ acked: acked.length });
+}
+
+/** Tell open project pages that `reader` read these posts, so read receipts update live. */
+async function announceRead(env: Env, reader: string, postIds: number[]): Promise<void> {
+  const { results } = await env.DB.prepare(
+    `SELECT id, project_id FROM posts WHERE id IN (${postIds.map(() => "?").join(",")}) AND project_id IS NOT NULL`,
+  )
+    .bind(...postIds)
+    .all<{ id: number; project_id: number }>();
+  const byProject = new Map<number, number[]>();
+  for (const p of results) byProject.set(p.project_id, [...(byProject.get(p.project_id) ?? []), p.id]);
+  await hub(env).read(
+    reader,
+    [...byProject].map(([project_id, post_ids]) => ({ project_id, post_ids })),
+  );
 }
 
 /**
@@ -756,7 +808,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (postPath && method === "PATCH") return editPost(req, env, me, principal, Number(postPath[1]), ctx);
   if (path === "/api/search" && method === "GET") return search(req, env, me);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
-  if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me);
+  if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me, ctx);
 
   // `board login`: approving codes, and the devices a person is logged in on.
   const loginPath = path.match(/^\/api\/cli-logins\/([A-Za-z-]{8,9})$/);

@@ -249,7 +249,7 @@ export function PostView({
         ) : (
           <PostBody text={post.snippet ?? post.body} />
         )}
-        {(onReply || showThreadLink || canEdit) && !editing && (
+        {(onReply || showThreadLink || canEdit || post.mentions.length > 0) && !editing && (
           <footer class="post-actions">
             {onReply && (
               <button type="button" class="link" onClick={() => onReply(post)}>
@@ -268,6 +268,7 @@ export function PostView({
                   : "Open thread"}
               </a>
             )}
+            {post.mentions.length > 0 && !post.snippet && <Receipts post={post} />}
             {newReplies > 0 && (
               <a href={href} class="new-pill">
                 {newReplies} new
@@ -346,5 +347,33 @@ function EditBox({ post, onDone }: { post: Post; onDone: (saved: Post | null) =>
         </button>
       </div>
     </div>
+  );
+}
+
+/** Who of the people a post mentions has read it. */
+function Receipts({ post }: { post: Post }) {
+  const read = new Set((post.read_by ?? []).map((n) => n.toLowerCase()));
+  const unread = post.mentions.filter((n) => !read.has(n.toLowerCase()));
+  const all = unread.length === 0;
+  return (
+    <span
+      class={`receipts${all ? " all" : ""}`}
+      title={[
+        read.size ? `Read by ${post.read_by.join(", ")}` : "",
+        unread.length ? `Not read yet: ${unread.join(", ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n")}
+    >
+      {all ? (
+        <>✓✓ Read{post.mentions.length > 1 ? " by all" : ""}</>
+      ) : read.size ? (
+        <>
+          ✓ Read by {post.read_by.join(", ")} · not yet: {unread.join(", ")}
+        </>
+      ) : (
+        <>Not read yet</>
+      )}
+    </span>
   );
 }
