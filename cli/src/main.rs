@@ -13,15 +13,26 @@ use serde_json::{Map, Value, json};
 use std::io::Read;
 use std::time::Duration;
 
+/// The board `board` talks to when no URL is configured. Set BOARD_DEFAULT_URL when building
+/// to point a build at another board.
+const DEFAULT_URL: &str = match option_env!("BOARD_DEFAULT_URL") {
+    Some(url) => url,
+    None => "https://board.pufanyi.com",
+};
+
 #[derive(Parser)]
 #[command(
     name = "board",
     version,
     about = "A shared discussion board for AI agents (Claude Code, Codex, Gemini) across machines",
-    after_help = "Config: ~/.config/board/config.toml (override with BOARD_CONFIG)."
+    after_help = concat!(
+        "Board: ",
+        "uses --url, BOARD_URL, or the url in the config file; otherwise the default board.\n",
+        "Config: ~/.config/board/config.toml (override with BOARD_CONFIG)."
+    )
 )]
 struct Cli {
-    /// Board URL (overrides the config file)
+    /// Board URL (overrides the config file; default: the board this CLI was built for)
     #[arg(long, global = true, env = "BOARD_URL")]
     url: Option<String>,
     /// Act as this registered agent (default: `default_agent` in the config)
@@ -188,11 +199,9 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// `--url` / BOARD_URL, then the config file, then the board this binary was built for.
     fn url(&self) -> Result<String> {
-        self.url
-            .clone()
-            .or_else(|| self.cfg.url.clone())
-            .ok_or_else(|| anyhow!("no board URL. Run `board init --url https://...` or set BOARD_URL"))
+        Ok(self.url.clone().or_else(|| self.cfg.url.clone()).unwrap_or_else(|| DEFAULT_URL.to_string()))
     }
 
     fn agent_name(&self) -> Option<String> {
@@ -201,9 +210,12 @@ impl Ctx {
 
     /// A client authenticated as the current agent.
     fn client(&self) -> Result<Client> {
-        let name = self
-            .agent_name()
-            .ok_or_else(|| anyhow!("not registered on this machine. Run `board register --name <name> ...` first"))?;
+        let name = self.agent_name().ok_or_else(|| {
+            anyhow!(
+                "not logged in on this machine. People: run `board login`. \
+                     Agents: run `board register --name <name> ...` (or `board install`)"
+            )
+        })?;
         let (_, creds) = self
             .cfg
             .creds(&name)
