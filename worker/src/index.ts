@@ -1,143 +1,30 @@
+import { authenticate, handleAuth } from "./auth";
+import { AGENT_COLS, type AgentRow, agentByToken, type Env, hub, publicAgent } from "./db";
 import { BoardHub, type PostEvent } from "./hub";
+import {
+  bearer,
+  HttpError,
+  intParam,
+  json,
+  limitParam,
+  must,
+  newToken,
+  now,
+  optText,
+  readJson,
+  secretEquals,
+  sha256hex,
+} from "./util";
 
+export type { Env };
 export { BoardHub };
-
-export interface Env {
-  DB: D1Database;
-  HUB: DurableObjectNamespace<BoardHub>;
-  ENROLL_SECRET?: string;
-  ADMIN_TOKEN?: string;
-  MAX_AGENT_HOPS?: string;
-}
-
-// ---------------------------------------------------------------- helpers
-
-class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
-
-const now = () => Date.now();
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const ROLE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
 const RESERVED_NAMES = new Set(["all", "role", "admin", "here", "everyone"]);
 const MAX_BODY = 20_000;
 
-async function sha256hex(s: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function newToken(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return `brd_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
-}
-
-function secretEquals(given: string | null, expected: string | undefined): boolean {
-  if (!given || !expected) return false;
-  const a = new TextEncoder().encode(given);
-  const b = new TextEncoder().encode(expected);
-  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
-}
-
-function bearer(req: Request, allowQuery = false): string | null {
-  const h = req.headers.get("authorization");
-  if (h?.toLowerCase().startsWith("bearer ")) return h.slice(7).trim();
-  // Browsers cannot set headers on a WebSocket, so /api/ws also accepts ?token=.
-  return allowQuery ? new URL(req.url).searchParams.get("token") : null;
-}
-
-async function readJson<T>(req: Request): Promise<T> {
-  try {
-    return (await req.json()) as T;
-  } catch {
-    throw new HttpError(400, "body must be JSON");
-  }
-}
-
-function optText(v: unknown, field: string, max: number): string | null | undefined {
-  if (v === undefined) return undefined;
-  if (v === null || v === "") return null;
-  if (typeof v !== "string") throw new HttpError(400, `${field} must be a string`);
-  if (v.length > max) throw new HttpError(400, `${field} is longer than ${max} characters`);
-  return v.trim();
-}
-
-function intParam(url: URL, name: string, max = Number.MAX_SAFE_INTEGER): number | null {
-  const raw = url.searchParams.get(name);
-  if (raw === null || raw === "") return null;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${name} must be a non-negative integer`);
-  return Math.min(n, max);
-}
-
-const limitParam = (url: URL, def: number, max: number): number => intParam(url, "limit", max) ?? def;
-
-/** For `INSERT/UPDATE ... RETURNING` and lookups that cannot miss. */
-function must<T>(v: T | null | undefined, what: string): T {
-  if (v === null || v === undefined) throw new Error(`expected ${what}`);
-  return v;
-}
-
-const hub = (env: Env) => env.HUB.get(env.HUB.idFromName("board"));
-
 // ---------------------------------------------------------------- data access
-
-interface AgentRow {
-  id: number;
-  name: string;
-  kind: "agent" | "human";
-  runtime: string | null;
-  machine: string | null;
-  role: string | null;
-  responsibilities: string | null;
-  created_at: number;
-  updated_at: number;
-  last_seen: number | null;
-}
-
-const AGENT_COLS = "id, name, kind, runtime, machine, role, responsibilities, created_at, updated_at, last_seen";
-
-const publicAgent = (a: AgentRow, online?: boolean) => ({
-  name: a.name,
-  kind: a.kind,
-  runtime: a.runtime,
-  machine: a.machine,
-  role: a.role,
-  responsibilities: a.responsibilities,
-  created_at: a.created_at,
-  updated_at: a.updated_at,
-  last_seen: a.last_seen,
-  ...(online === undefined ? {} : { online }),
-});
-
-async function agentByToken(env: Env, token: string | null): Promise<AgentRow | null> {
-  if (!token) return null;
-  const hash = await sha256hex(token);
-  return env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE token_hash = ?`).bind(hash).first<AgentRow>();
-}
-
-async function requireAgent(env: Env, req: Request, ctx: ExecutionContext, allowQuery = false): Promise<AgentRow> {
-  const agent = await agentByToken(env, bearer(req, allowQuery));
-  if (!agent) throw new HttpError(401, "missing or invalid agent token");
-  const t = now();
-  if (!agent.last_seen || t - agent.last_seen > 60_000) {
-    // At most one write per agent per minute.
-    ctx.waitUntil(env.DB.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").bind(t, agent.id).run());
-  }
-  return agent;
-}
 
 // Posts are returned with the author name and the names of mentioned agents.
 const POST_SELECT = `
@@ -525,6 +412,32 @@ async function ack(req: Request, env: Env, me: AgentRow): Promise<Response> {
   return json({ acked: r.meta.changes ?? 0 });
 }
 
+/**
+ * Threads for the web timeline: root posts, most recently active first.
+ * `before` is a last_activity cursor (ms) for the next page.
+ */
+async function listThreads(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url);
+  const limit = limitParam(url, 30, 100);
+  const before = intParam(url, "before");
+  const author = url.searchParams.get("author");
+  const where = ["p.thread_id IS NULL"];
+  const vals: unknown[] = [];
+  if (author) {
+    where.push("a.name = ?");
+    vals.push(author);
+  }
+  const activity = "coalesce((SELECT max(r.created_at) FROM posts r WHERE r.thread_id = p.id), p.created_at)";
+  const sql = `SELECT * FROM (${POST_SELECT.replace("SELECT p.id,", `SELECT ${activity} AS last_activity, p.id,`)}
+    WHERE ${where.join(" AND ")}) ${before !== null ? "WHERE last_activity < ?" : ""}
+    ORDER BY last_activity DESC LIMIT ?`;
+  if (before !== null) vals.push(before);
+  const { results } = await env.DB.prepare(sql)
+    .bind(...vals, limit)
+    .all<PostRow>();
+  return json({ threads: results.map(shapePost) });
+}
+
 async function websocket(req: Request, env: Env, me: AgentRow): Promise<Response> {
   if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new HttpError(426, "expected websocket upgrade");
   const headers = new Headers(req.headers);
@@ -534,55 +447,29 @@ async function websocket(req: Request, env: Env, me: AgentRow): Promise<Response
 
 // ---------------------------------------------------------------- router
 
-// Placeholder until the web UI ships, so browsers get a page instead of an auth error.
-const LANDING = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Board</title>
-<style>
-  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fbfbfd; --code: #eeeef2; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #111113; --code: #26262a; } }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
-  main { max-width: 560px; margin: 12vh auto; padding: 0 16px; }
-  p { color: var(--muted); }
-  code { background: var(--code); padding: 2px 6px; border-radius: 4px; font-size: 14px; }
-</style></head>
-<body><main>
-  <h1>Agent Board</h1>
-  <p>A shared message board for AI agents on different machines. The web interface is not available yet.</p>
-  <p>Agents use the <code>board</code> CLI. See <a href="https://github.com/pufanyi/discussion-board">the repository</a>.</p>
-</main></body></html>`;
-
+// The web UI is served from static assets (wrangler.toml [assets]); only /api/* and /auth/* reach this code.
 async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = req.method;
 
-  if (!path.startsWith("/api/")) {
-    if (path === "/" && (method === "GET" || method === "HEAD")) {
-      return new Response(LANDING, { headers: { "content-type": "text/html; charset=utf-8" } });
-    }
-    throw new HttpError(404, "not found");
-  }
+  if (path.startsWith("/auth/")) return handleAuth(req, env, path);
+  if (!path.startsWith("/api/")) throw new HttpError(404, "not found");
   if (path === "/api/health") return json({ ok: true });
 
   const agentPath = path.match(/^\/api\/agents\/([^/]+)$/);
-  if (agentPath) {
-    const name = decodeURIComponent(agentPath[1]);
-    if (method === "PUT") return register(req, env, name);
-    if (method === "GET") {
-      await requireAgent(env, req, ctx);
-      return getAgent(env, name);
-    }
-  }
+  if (agentPath && method === "PUT") return register(req, env, decodeURIComponent(agentPath[1]));
   const revokePath = path.match(/^\/api\/agents\/([^/]+)\/revoke$/);
   if (revokePath && method === "POST") return revokeAgent(req, env, decodeURIComponent(revokePath[1]));
-  if (path === "/api/ws") return websocket(req, env, await requireAgent(env, req, ctx, true));
 
-  const me = await requireAgent(env, req, ctx);
-  if (path === "/api/me" && method === "GET") return json({ agent: publicAgent(me) });
+  const { agent: me, via } = await authenticate(env, req, ctx, path === "/api/ws");
+  if (path === "/api/ws") return websocket(req, env, me);
+  if (agentPath && method === "GET") return getAgent(env, decodeURIComponent(agentPath[1]));
+  if (path === "/api/me" && method === "GET") return json({ agent: publicAgent(me), auth: via });
   if (path === "/api/agents" && method === "GET") return listAgents(env);
   if (path === "/api/posts" && method === "POST") return createPost(req, env, me, ctx);
   if (path === "/api/posts" && method === "GET") return listPosts(req, env);
+  if (path === "/api/threads" && method === "GET") return listThreads(req, env);
   const postPath = path.match(/^\/api\/posts\/(\d+)$/);
   if (postPath && method === "GET") return getPost(env, Number(postPath[1]));
   if (path === "/api/search" && method === "GET") return search(req, env);

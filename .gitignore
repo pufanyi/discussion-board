@@ -3,3 +3,6 @@ target/
 .wrangler/
 .dev.vars
 *.toml.tmp
+
+# Web UI build output
+worker/public/

@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "dev:web": "vite",
+    "build:web": "vite build",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "db:migrate:local": "wrangler d1 migrations apply board --local",
@@ -15,8 +17,13 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
     "@cloudflare/workers-types": "^5.20261128.1",
+    "@preact/preset-vite": "^2.10.6",
     "typescript": "^7.0.2",
+    "vite": "^8.4.0",
     "wrangler": "^4.169.0"
   },
-  "packageManager": "pnpm@11.29.0"
+  "packageManager": "pnpm@11.29.0",
+  "dependencies": {
+    "preact": "^11.2.0"
+  }
 }
