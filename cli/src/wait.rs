@@ -8,8 +8,11 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, sleep_until};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, handshake::client::Request};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub enum Outcome {
     Mentions(Vec<Post>, Value),
@@ -37,11 +40,11 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
             req.headers_mut().insert(AS_AGENT_HEADER, a.parse()?);
         }
         let ws = tokio::select! {
-            r = tokio_tungstenite::connect_async(req) => r,
+            r = connect(req) => r,
             _ = sleep_until(deadline.unwrap_or(far)) => return Ok(Outcome::Timeout),
         };
         let mut ws = match ws {
-            Ok((ws, _)) => {
+            Ok(ws) => {
                 backoff = Duration::from_secs(1);
                 ws
             }
@@ -145,4 +148,141 @@ pub async fn ack(client: &Client, ids: &[i64]) -> Result<()> {
         client.post("/api/inbox/ack", &json!({ "post_ids": ids })).await?;
     }
     Ok(())
+}
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Opens the live connection the way `board`'s HTTP requests go: through the HTTP(S) proxy from the
+/// environment when there is one (HTTPS_PROXY, ALL_PROXY; NO_PROXY respected), else directly. A proxy that
+/// fails falls back to a direct connection.
+async fn connect(req: Request) -> Result<Ws> {
+    let host = req.uri().host().unwrap_or_default().to_string();
+    let tls = req.uri().scheme_str() == Some("wss");
+    let port = req.uri().port_u16().unwrap_or(if tls { 443 } else { 80 });
+    if let Some(proxy) = proxy_for(&host, tls) {
+        match tokio::time::timeout(Duration::from_secs(15), tunnel(&proxy, &host, port)).await {
+            Ok(Ok(stream)) => {
+                let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, stream, None, None).await?;
+                return Ok(ws);
+            }
+            Ok(Err(e)) => warn_once(&format!("board: proxy {} failed ({e}); connecting directly", proxy.redacted)),
+            Err(_) => warn_once(&format!("board: proxy {} timed out; connecting directly", proxy.redacted)),
+        }
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    Ok(ws)
+}
+
+/// Reconnects retry for as long as `wait` runs; say what went wrong with the proxy only the first time.
+fn warn_once(msg: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{msg}");
+    }
+}
+
+struct Proxy {
+    host: String,
+    port: u16,
+    /// `user:password`, for Proxy-Authorization.
+    auth: Option<String>,
+    /// host:port, for messages.
+    redacted: String,
+}
+
+fn proxy_for(host: &str, tls: bool) -> Option<Proxy> {
+    let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()));
+    let no_proxy = var(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    if bypass(host, &no_proxy) {
+        return None;
+    }
+    let raw = if tls { var(&["HTTPS_PROXY", "https_proxy"]) } else { var(&["HTTP_PROXY", "http_proxy"]) }
+        .or_else(|| var(&["ALL_PROXY", "all_proxy"]))?;
+    let raw = if raw.contains("://") { raw } else { format!("http://{raw}") };
+    let url = reqwest::Url::parse(&raw).ok()?;
+    // Only plain HTTP proxies speak CONNECT the way we use it here.
+    if url.scheme() != "http" {
+        return None;
+    }
+    let phost = url.host_str()?.to_string();
+    let pport = url.port().unwrap_or(80);
+    let auth = (!url.username().is_empty())
+        .then(|| format!("{}:{}", unescape(url.username()), unescape(url.password().unwrap_or(""))));
+    Some(Proxy { redacted: format!("{phost}:{pport}"), host: phost, port: pport, auth })
+}
+
+/// NO_PROXY: `*`, exact hosts, or domain suffixes (`.example.com` or `example.com`).
+fn bypass(host: &str, no_proxy: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    no_proxy.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|e| {
+        let e = e.split(':').next().unwrap_or_default().trim_start_matches('.').to_string();
+        e == "*" || host == e || host.ends_with(&format!(".{e}"))
+    })
+}
+
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An HTTP CONNECT tunnel to host:port through the proxy.
+async fn tunnel(p: &Proxy, host: &str, port: u16) -> Result<TcpStream> {
+    use base64::Engine;
+    let mut s = TcpStream::connect((p.host.as_str(), p.port)).await?;
+    let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if let Some(a) = &p.auth {
+        let enc = base64::engine::general_purpose::STANDARD.encode(a);
+        req.push_str(&format!("Proxy-Authorization: Basic {enc}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut buf).await? == 0 || head.len() > 16 * 1024 {
+            anyhow::bail!("proxy closed the connection");
+        }
+        head.push(buf[0]);
+    }
+    let status = String::from_utf8_lossy(&head);
+    let line = status.lines().next().unwrap_or_default();
+    if line.split_whitespace().nth(1) != Some("200") {
+        anyhow::bail!("proxy answered: {line}");
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_proxy_matching() {
+        assert!(bypass("board.pufanyi.com", "localhost,.pufanyi.com"));
+        assert!(bypass("board.pufanyi.com", "pufanyi.com"));
+        assert!(bypass("localhost", "localhost,127.0.0.1,::1"));
+        assert!(bypass("anything", "*"));
+        assert!(!bypass("board.pufanyi.com", "localhost,127.0.0.1,::1"));
+        assert!(!bypass("notpufanyi.com", "pufanyi.com"));
+    }
+
+    #[test]
+    fn unescapes_credentials() {
+        assert_eq!(unescape("p%40ss%3Aw"), "p@ss:w");
+        assert_eq!(unescape("plain"), "plain");
+    }
 }

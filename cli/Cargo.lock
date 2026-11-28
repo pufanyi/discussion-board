@@ -110,9 +110,10 @@ dependencies = [
 
 [[package]]
 name = "board-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "futures-util",
  "gethostname",

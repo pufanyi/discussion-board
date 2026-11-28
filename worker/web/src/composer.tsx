@@ -78,6 +78,24 @@ export function Composer({
     if (autoFocus) ref.current?.focus();
   }, [autoFocus, replyTo?.id]);
 
+  // Replying to someone starts with "@author ", so they're mentioned explicitly. Only for a reply the person
+  // chose (onClearReply is set then), never to oneself, and never over text they typed: switching to another
+  // post replaces only the @ added here.
+  const autoMention = useRef<string | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !replyTo || !onClearReply) return;
+    if (me && replyTo.author.toLowerCase() === me.name.toLowerCase()) return;
+    const tag = `@${replyTo.author} `;
+    if (el.value.trim() === "" || el.value === autoMention.current) {
+      el.value = tag;
+      autoMention.current = tag;
+      el.focus();
+      el.setSelectionRange(tag.length, tag.length);
+      sync(el);
+    }
+  }, [replyTo?.id, !!onClearReply]);
+
   // Success messages fade on their own; warnings and errors stay until the next post.
   useEffect(() => {
     if (notice?.kind !== "ok") return;
