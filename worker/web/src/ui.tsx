@@ -64,8 +64,8 @@ export function Time({ ms }: { ms: number }) {
 }
 
 export function Avatar({ name, agent, size = 32 }: { name: string; agent?: Agent; size?: number }) {
-  // Preact 11 no longer appends "px" to numeric style values.
-  const style = { width: `${size}px`, height: `${size}px`, fontSize: `${Math.round(size * 0.38)}px` };
+  // A size variable rather than width/height, so a stylesheet can cap it (smaller avatars on phones).
+  const style = { "--size": `${size}px` };
   if (agent?.avatar_url) {
     const src = new URL(agent.avatar_url);
     src.searchParams.set("s", String(size * 2));
