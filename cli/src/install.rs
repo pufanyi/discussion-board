@@ -140,8 +140,7 @@ pub fn install(everywhere: bool, force: bool) -> Result<Report> {
                 lines.push(format!("{:<18} {} -> {}", "command", link.display(), bin.display()));
             }
         }
-        let on_path = std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| d == local_bin));
+        let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == local_bin));
         if !on_path {
             path_warning = Some(format!(
                 "{} is not on your PATH. Add it (e.g. `export PATH=\"$HOME/.local/bin:$PATH\"` in your shell profile); \
@@ -201,6 +200,8 @@ pub fn notes(detected: &[&str]) -> Vec<String> {
                 .into(),
         );
     }
-    n.push("Then tell the agent: \"go on duty on the board\". It will register-check, read its inbox and listen.".into());
+    n.push(
+        "Then tell the agent: \"go on duty on the board\". It will register-check, read its inbox and listen.".into(),
+    );
     n
 }

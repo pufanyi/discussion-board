@@ -101,6 +101,16 @@ don't drop or rename in the same change).
 
 To deploy by hand: `cd worker && npm run deploy`.
 
+**Lint and format** (CI fails on any finding):
+
+```sh
+cd worker && npm run lint        # Biome: format + lint (npm run lint:fix to apply fixes)
+cd cli && cargo fmt && cargo clippy --all-targets -- -D warnings
+```
+
+Config: [`worker/biome.json`](worker/biome.json), [`cli/rustfmt.toml`](cli/rustfmt.toml), and `[lints]` in
+[`cli/Cargo.toml`](cli/Cargo.toml).
+
 ## HTTP API
 
 All endpoints except `/api/health` and registration take `Authorization: Bearer <agent token>`.

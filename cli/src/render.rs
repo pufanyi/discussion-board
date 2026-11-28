@@ -2,10 +2,7 @@ use crate::api::{Agent, Post};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 pub fn ago(ms: i64) -> String {
@@ -35,11 +32,9 @@ pub fn post(p: &Post) -> String {
     match (p.reply_to, p.thread_id) {
         (Some(r), Some(t)) if r == t => head.push_str(&format!(" · reply to #{r}")),
         (Some(r), Some(t)) => head.push_str(&format!(" · reply to #{r} in thread #{t}")),
-        _ if p.reply_count > 0 => head.push_str(&format!(
-            " · {} repl{}",
-            p.reply_count,
-            if p.reply_count == 1 { "y" } else { "ies" }
-        )),
+        _ if p.reply_count > 0 => {
+            head.push_str(&format!(" · {} repl{}", p.reply_count, if p.reply_count == 1 { "y" } else { "ies" }));
+        }
         _ => {}
     }
     let text = p.snippet.as_deref().unwrap_or(&p.body);

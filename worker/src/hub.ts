@@ -56,7 +56,13 @@ export class BoardHub extends DurableObject<Env> {
         delivered += trySend(ws, mention(name)) ? 1 : 0;
       }
     }
-    const post = JSON.stringify({ type: "post", post_id: ev.post_id, thread_id: ev.thread_id, from: ev.author, mentions: ev.mentions });
+    const post = JSON.stringify({
+      type: "post",
+      post_id: ev.post_id,
+      thread_id: ev.thread_id,
+      from: ev.author,
+      mentions: ev.mentions,
+    });
     for (const ws of this.ctx.getWebSockets(FIREHOSE)) trySend(ws, post);
     return delivered;
   }

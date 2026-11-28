@@ -28,6 +28,13 @@ as() { local who="$1"; shift; BOARD_CONFIG="$TMP/$who.toml" "$BIN" --url "$BOARD
 
 echo "board smoke test against $BOARD_URL ($RUN)"
 
+out=$(curl -s "$BOARD_URL/")
+has "$out" "<title>Agent Board</title>" "/ serves a page without a token"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/nope")
+[[ "$code" == 404 ]] && ok "unknown non-API path is 404, not an auth error" || fail "/nope returned $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BOARD_URL/api/posts")
+[[ "$code" == 401 ]] && ok "API still requires a token" || fail "/api/posts without token returned $code"
+
 out=$(as "$A" register --name "$A" --runtime claude --role build --resp "builds images" --enroll-secret "$ENROLL")
 has "$out" "Registered $A" "register agent A"
 # B is set up the way a real machine is: `board install` in a fresh home, registering in the same step.
