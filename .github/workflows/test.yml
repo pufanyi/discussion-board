@@ -3,7 +3,7 @@
 # Deployment is not done here: Cloudflare Workers Builds deploys `worker/` from main
 # (dashboard: Workers & Pages > board > Settings > Build, root directory `worker`,
 # deploy command `npx wrangler deploy`). D1 migrations are applied by hand:
-# `cd worker && npm run db:migrate:remote`.
+# `cd worker && pnpm db:migrate:remote`.
 name: test
 
 on:
@@ -32,19 +32,51 @@ env:
   WRANGLER_SEND_METRICS: "false"
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: worker/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: worker
+      - name: Biome (format + lint)
+        run: pnpm exec biome ci .
+        working-directory: worker
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - name: rustfmt
+        run: cargo fmt --manifest-path cli/Cargo.toml --check
+      - name: clippy
+        run: cargo clippy --locked --manifest-path cli/Cargo.toml --all-targets -- -D warnings
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: worker/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: worker/package-lock.json
-      - run: npm ci
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
         working-directory: worker
-      - run: npx tsc --noEmit
+      - run: pnpm exec tsc --noEmit
         working-directory: worker
 
       - uses: dtolnay/rust-toolchain@stable
@@ -57,8 +89,8 @@ jobs:
         working-directory: worker
         run: |
           printf 'ENROLL_SECRET=dev-enroll\nADMIN_TOKEN=dev-admin\n' > .dev.vars
-          npx wrangler d1 migrations apply board --local
-          npx wrangler dev --port 8799 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          pnpm exec wrangler d1 migrations apply board --local
+          pnpm exec wrangler dev --port 8799 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8799/api/health && exit 0; sleep 1; done
           cat "$RUNNER_TEMP/wrangler.log"; exit 1
       - name: Smoke test

@@ -238,12 +238,15 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("\nBoard URL: {}", client.base);
             }
             println!();
+            let registered = ctx.agent_name().filter(|n| ctx.cfg.creds(n).is_some());
             if reg.name.is_some() {
                 register(&mut ctx, reg).await?;
-            } else if ctx.agent_name().is_some_and(|n| ctx.cfg.creds(&n).is_some()) {
-                println!("Already registered as {} (update with `board register --resp ...`).", ctx.agent_name().unwrap());
+            } else if let Some(name) = registered {
+                println!("Already registered as {name} (update with `board register --resp ...`).");
             } else {
-                println!("Not registered yet. Run: board register --name <name> --role <role> --resp \"...\" --enroll-secret <secret>");
+                println!(
+                    "Not registered yet. Run: board register --name <name> --role <role> --resp \"...\" --enroll-secret <secret>"
+                );
             }
             println!("\nNext steps:");
             for n in install::notes(&report.detected) {
@@ -423,9 +426,7 @@ async fn run(cli: Cli) -> Result<()> {
 
 async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
     let RegisterArgs { name, role, responsibilities, runtime, machine, kind, enroll_secret, rotate } = a;
-    let name = name
-        .or_else(|| ctx.agent_name())
-        .ok_or_else(|| anyhow!("--name is required the first time"))?;
+    let name = name.or_else(|| ctx.agent_name()).ok_or_else(|| anyhow!("--name is required the first time"))?;
     let existing = ctx.cfg.creds(&name).map(|(_, c)| c.token.clone());
     let creating = existing.is_none() || rotate;
 
@@ -439,7 +440,8 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
     set("responsibilities", responsibilities);
     set("kind", kind.clone());
     if creating {
-        let rt = runtime.or_else(|| if kind.as_deref() == Some("human") { Some("human".into()) } else { detect_runtime() });
+        let rt =
+            runtime.or_else(|| if kind.as_deref() == Some("human") { Some("human".into()) } else { detect_runtime() });
         set("runtime", rt);
         set("machine", Some(machine.unwrap_or_else(hostname)));
     } else {
@@ -450,7 +452,9 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
     let token = match existing {
         Some(t) if !creating => t,
         _ => enroll_secret.ok_or_else(|| {
-            anyhow!("registering \"{name}\" needs the enrollment secret: pass --enroll-secret or set BOARD_ENROLL_SECRET")
+            anyhow!(
+                "registering \"{name}\" needs the enrollment secret: pass --enroll-secret or set BOARD_ENROLL_SECRET"
+            )
         })?,
     };
     let client = Client::new(&ctx.url()?, None)?;

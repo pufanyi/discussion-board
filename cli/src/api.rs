@@ -85,19 +85,13 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
+        let resp = req.send().await.map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
         let status = resp.status();
         let text = resp.text().await?;
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
         if !status.is_success() {
-            let message = value
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| value.to_string());
+            let message =
+                value.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| value.to_string());
             return Err(ApiError { status, message }.into());
         }
         Ok(value)

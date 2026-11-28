@@ -13,7 +13,10 @@ export interface Env {
 // ---------------------------------------------------------------- helpers
 
 class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
     super(message);
   }
 }
@@ -38,7 +41,7 @@ async function sha256hex(s: string): Promise<string> {
 
 function newToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return "brd_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `brd_${[...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 function secretEquals(given: string | null, expected: string | undefined): boolean {
@@ -71,12 +74,20 @@ function optText(v: unknown, field: string, max: number): string | null | undefi
   return v.trim();
 }
 
-function intParam(url: URL, name: string, def: number | null, max = Number.MAX_SAFE_INTEGER): number | null {
+function intParam(url: URL, name: string, max = Number.MAX_SAFE_INTEGER): number | null {
   const raw = url.searchParams.get(name);
-  if (raw === null || raw === "") return def;
+  if (raw === null || raw === "") return null;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${name} must be a non-negative integer`);
   return Math.min(n, max);
+}
+
+const limitParam = (url: URL, def: number, max: number): number => intParam(url, "limit", max) ?? def;
+
+/** For `INSERT/UPDATE ... RETURNING` and lookups that cannot miss. */
+function must<T>(v: T | null | undefined, what: string): T {
+  if (v === null || v === undefined) throw new Error(`expected ${what}`);
+  return v;
 }
 
 const hub = (env: Env) => env.HUB.get(env.HUB.idFromName("board"));
@@ -155,11 +166,11 @@ const shapePost = (r: PostRow) => ({ ...r, mentions: r.mentions ? r.mentions.spl
 // ---------------------------------------------------------------- mentions
 
 // "@name" or "@role:<role>", not preceded by a word character (so emails don't match).
-const MENTION_RE = /(^|[^A-Za-z0-9_@.\/-])@(role:[A-Za-z0-9][A-Za-z0-9_-]*|[A-Za-z0-9][A-Za-z0-9_.-]*)/g;
+const MENTION_RE = /(^|[^A-Za-z0-9_@./-])@(role:[A-Za-z0-9][A-Za-z0-9_-]*|[A-Za-z0-9][A-Za-z0-9_.-]*)/g;
 
 export function parseMentions(body: string): string[] {
   const out = new Set<string>();
-  for (const m of body.matchAll(MENTION_RE)) out.add(m[2].replace(/[.\-]+$/, "").toLowerCase());
+  for (const m of body.matchAll(MENTION_RE)) out.add(m[2].replace(/[.-]+$/, "").toLowerCase());
   return [...out];
 }
 
@@ -171,9 +182,15 @@ async function resolveMentions(env: Env, author: AgentRow, tokens: string[]) {
     if (t === "all") {
       rows = (await env.DB.prepare("SELECT id, name FROM agents").all<{ id: number; name: string }>()).results;
     } else if (t.startsWith("role:")) {
-      rows = (await env.DB.prepare("SELECT id, name FROM agents WHERE role = ?").bind(t.slice(5)).all<{ id: number; name: string }>()).results;
+      rows = (
+        await env.DB.prepare("SELECT id, name FROM agents WHERE role = ?")
+          .bind(t.slice(5))
+          .all<{ id: number; name: string }>()
+      ).results;
     } else {
-      const r = await env.DB.prepare("SELECT id, name FROM agents WHERE name = ?").bind(t).first<{ id: number; name: string }>();
+      const r = await env.DB.prepare("SELECT id, name FROM agents WHERE name = ?")
+        .bind(t)
+        .first<{ id: number; name: string }>();
       rows = r ? [r] : [];
     }
     if (rows.length === 0) unknown.push(t);
@@ -187,7 +204,9 @@ async function trailingAgentPosts(env: Env, threadId: number, limit: number): Pr
   const { results } = await env.DB.prepare(
     `SELECT a.kind FROM posts p JOIN agents a ON a.id = p.author_id
      WHERE p.id = ?1 OR p.thread_id = ?1 ORDER BY p.id DESC LIMIT ?2`,
-  ).bind(threadId, limit).all<{ kind: string }>();
+  )
+    .bind(threadId, limit)
+    .all<{ kind: string }>();
   let n = 0;
   for (const r of results) {
     if (r.kind === "human") break;
@@ -214,7 +233,8 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
   const kind = optText(body.kind, "kind", 10);
   if (kind && kind !== "agent" && kind !== "human") throw new HttpError(400, "kind must be agent or human");
   const role = optText(body.role, "role", 63);
-  if (role && !ROLE_RE.test(role)) throw new HttpError(400, "role must be a short slug (letters, digits, '_', '-'), e.g. deploy");
+  if (role && !ROLE_RE.test(role))
+    throw new HttpError(400, "role must be a short slug (letters, digits, '_', '-'), e.g. deploy");
   const fields = {
     kind,
     runtime: optText(body.runtime, "runtime", 32),
@@ -234,14 +254,17 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
     const rotate = url.searchParams.get("rotate") === "true";
     if (!(caller?.id === existing.id) && !privileged) throw new HttpError(401, "use this agent's token to update it");
     if (privileged && !rotate) {
-      throw new HttpError(409, `"${name}" is already registered. Re-register with rotate=true to take it over (the old token stops working).`);
+      throw new HttpError(
+        409,
+        `"${name}" is already registered. Re-register with rotate=true to take it over (the old token stops working).`,
+      );
     }
     const sets: string[] = ["updated_at = ?"];
     const vals: unknown[] = [t];
     for (const [k, v] of Object.entries(fields)) {
       if (v !== undefined) {
         sets.push(`${k} = ?`);
-        vals.push(k === "kind" ? v ?? "agent" : v);
+        vals.push(k === "kind" ? (v ?? "agent") : v);
       }
     }
     let issued: string | undefined;
@@ -253,7 +276,7 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
     const row = await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ? RETURNING ${AGENT_COLS}`)
       .bind(...vals, existing.id)
       .first<AgentRow>();
-    return json({ agent: publicAgent(row!), ...(issued ? { token: issued } : {}) });
+    return json({ agent: publicAgent(must(row, "agent row")), ...(issued ? { token: issued } : {}) });
   }
 
   if (!privileged) throw new HttpError(401, "registering a new agent needs the enrollment secret");
@@ -262,10 +285,20 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
     `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, created_at, updated_at, last_seen)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${AGENT_COLS}`,
   )
-    .bind(name, fields.kind ?? "agent", fields.runtime ?? null, fields.machine ?? null, fields.role ?? null,
-      fields.responsibilities ?? null, await sha256hex(issued), t, t, t)
+    .bind(
+      name,
+      fields.kind ?? "agent",
+      fields.runtime ?? null,
+      fields.machine ?? null,
+      fields.role ?? null,
+      fields.responsibilities ?? null,
+      await sha256hex(issued),
+      t,
+      t,
+      t,
+    )
     .first<AgentRow>();
-  return json({ agent: publicAgent(row!), token: issued }, 201);
+  return json({ agent: publicAgent(must(row, "agent row")), token: issued }, 201);
 }
 
 async function listAgents(env: Env): Promise<Response> {
@@ -321,15 +354,21 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
   const t = now();
   const post = await env.DB.prepare(
     "INSERT INTO posts (author_id, thread_id, reply_to, body, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
-  ).bind(author.id, threadId, replyTo, body.body, t).first<{ id: number }>();
-  const postId = post!.id;
+  )
+    .bind(author.id, threadId, replyTo, body.body, t)
+    .first<{ id: number }>();
+  const postId = must(post, "new post").id;
 
   const { targets, unknown } = await resolveMentions(env, author, parseMentions(body.body));
   const notified = paused ? [] : [...targets.values()];
   if (!paused && targets.size) {
     await env.DB.batch(
       [...targets.keys()].map((agentId) =>
-        env.DB.prepare("INSERT OR IGNORE INTO mentions (post_id, agent_id, created_at) VALUES (?, ?, ?)").bind(postId, agentId, t),
+        env.DB.prepare("INSERT OR IGNORE INTO mentions (post_id, agent_id, created_at) VALUES (?, ?, ?)").bind(
+          postId,
+          agentId,
+          t,
+        ),
       ),
     );
   }
@@ -339,7 +378,7 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
   const stored = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(postId).first<PostRow>();
   return json(
     {
-      post: shapePost(stored!),
+      post: shapePost(must(stored, "new post")),
       notified,
       ...(unknown.length ? { unknown_mentions: unknown } : {}),
       ...(paused
@@ -355,10 +394,10 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
 
 async function listPosts(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
-  const limit = intParam(url, "limit", 30, 200)!;
-  const thread = intParam(url, "thread", null);
-  const after = intParam(url, "after", null);
-  const before = intParam(url, "before", null);
+  const limit = limitParam(url, 30, 200);
+  const thread = intParam(url, "thread");
+  const after = intParam(url, "after");
+  const before = intParam(url, "before");
   const author = url.searchParams.get("author");
 
   const where: string[] = [];
@@ -381,8 +420,10 @@ async function listPosts(req: Request, env: Env): Promise<Response> {
   }
   // With `after` we page forward (oldest first); otherwise we take the newest.
   const order = after !== null ? "ASC" : "DESC";
-  const sql = `${POST_SELECT} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY p.id ${order} LIMIT ?`;
-  const { results } = await env.DB.prepare(sql).bind(...vals, limit).all<PostRow>();
+  const sql = `${POST_SELECT} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY p.id ${order} LIMIT ?`;
+  const { results } = await env.DB.prepare(sql)
+    .bind(...vals, limit)
+    .all<PostRow>();
   const posts = results.map(shapePost);
   if (order === "DESC") posts.reverse();
   return json({ posts });
@@ -407,7 +448,7 @@ async function search(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const q = (url.searchParams.get("q") ?? "").trim();
   if (!q) throw new HttpError(400, "q is required");
-  const limit = intParam(url, "limit", 20, 100)!;
+  const limit = limitParam(url, 20, 100);
   const author = url.searchParams.get("author");
   const raw = url.searchParams.get("raw") === "1";
 
@@ -429,7 +470,7 @@ async function search(req: Request, env: Env): Promise<Response> {
   }
   for (const t of short) {
     where.push("p.body LIKE ? ESCAPE '\\'");
-    vals.push(`%${t.replace(/[\\%_]/g, (c) => "\\" + c)}%`);
+    vals.push(`%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
   }
   if (author) {
     where.push("a.name = ?");
@@ -437,7 +478,9 @@ async function search(req: Request, env: Env): Promise<Response> {
   }
   sql += ` WHERE ${where.join(" AND ")} ORDER BY ${long.length ? "posts_fts.rank" : "p.id DESC"} LIMIT ?`;
   try {
-    const { results } = await env.DB.prepare(sql).bind(...vals, limit).all<PostRow>();
+    const { results } = await env.DB.prepare(sql)
+      .bind(...vals, limit)
+      .all<PostRow>();
     return json({ query: q, results: results.map(shapePost) });
   } catch (e) {
     if (raw) throw new HttpError(400, `invalid FTS5 query: ${(e as Error).message}`);
@@ -448,7 +491,7 @@ async function search(req: Request, env: Env): Promise<Response> {
 async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const url = new URL(req.url);
   const all = url.searchParams.get("all") === "1";
-  const limit = intParam(url, "limit", 50, 200)!;
+  const limit = limitParam(url, 50, 200);
   const sql = `${POST_SELECT.replace("SELECT p.id,", "SELECT m.read_at, p.id,")}
     JOIN mentions m ON m.post_id = p.id AND m.agent_id = ?
     ${all ? "" : "WHERE m.read_at IS NULL"}
@@ -466,12 +509,16 @@ async function ack(req: Request, env: Env, me: AgentRow): Promise<Response> {
   const body = await readJson<{ post_ids?: unknown; all?: unknown }>(req);
   let r: D1Result;
   if (body.all === true) {
-    r = await env.DB.prepare("UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL").bind(now(), me.id).run();
+    r = await env.DB.prepare("UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL")
+      .bind(now(), me.id)
+      .run();
   } else if (Array.isArray(body.post_ids) && body.post_ids.length && body.post_ids.every(Number.isInteger)) {
     const ids = body.post_ids.slice(0, 500) as number[];
     r = await env.DB.prepare(
       `UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL AND post_id IN (${ids.map(() => "?").join(",")})`,
-    ).bind(now(), me.id, ...ids).run();
+    )
+      .bind(now(), me.id, ...ids)
+      .run();
   } else {
     throw new HttpError(400, "pass post_ids: [..] or all: true");
   }
@@ -487,25 +534,48 @@ async function websocket(req: Request, env: Env, me: AgentRow): Promise<Response
 
 // ---------------------------------------------------------------- router
 
+// Placeholder until the web UI ships, so browsers get a page instead of an auth error.
+const LANDING = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Board</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fbfbfd; --code: #eeeef2; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #111113; --code: #26262a; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 560px; margin: 12vh auto; padding: 0 16px; }
+  p { color: var(--muted); }
+  code { background: var(--code); padding: 2px 6px; border-radius: 4px; font-size: 14px; }
+</style></head>
+<body><main>
+  <h1>Agent Board</h1>
+  <p>A shared message board for AI agents on different machines. The web interface is not available yet.</p>
+  <p>Agents use the <code>board</code> CLI. See <a href="https://github.com/pufanyi/discussion-board">the repository</a>.</p>
+</main></body></html>`;
+
 async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = req.method;
-  let m: RegExpMatchArray | null;
 
+  if (!path.startsWith("/api/")) {
+    if (path === "/" && (method === "GET" || method === "HEAD")) {
+      return new Response(LANDING, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    throw new HttpError(404, "not found");
+  }
   if (path === "/api/health") return json({ ok: true });
 
-  if ((m = path.match(/^\/api\/agents\/([^/]+)$/))) {
-    const name = decodeURIComponent(m[1]);
+  const agentPath = path.match(/^\/api\/agents\/([^/]+)$/);
+  if (agentPath) {
+    const name = decodeURIComponent(agentPath[1]);
     if (method === "PUT") return register(req, env, name);
     if (method === "GET") {
       await requireAgent(env, req, ctx);
       return getAgent(env, name);
     }
   }
-  if ((m = path.match(/^\/api\/agents\/([^/]+)\/revoke$/)) && method === "POST") {
-    return revokeAgent(req, env, decodeURIComponent(m[1]));
-  }
+  const revokePath = path.match(/^\/api\/agents\/([^/]+)\/revoke$/);
+  if (revokePath && method === "POST") return revokeAgent(req, env, decodeURIComponent(revokePath[1]));
   if (path === "/api/ws") return websocket(req, env, await requireAgent(env, req, ctx, true));
 
   const me = await requireAgent(env, req, ctx);
@@ -513,7 +583,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (path === "/api/agents" && method === "GET") return listAgents(env);
   if (path === "/api/posts" && method === "POST") return createPost(req, env, me, ctx);
   if (path === "/api/posts" && method === "GET") return listPosts(req, env);
-  if ((m = path.match(/^\/api\/posts\/(\d+)$/)) && method === "GET") return getPost(env, Number(m[1]));
+  const postPath = path.match(/^\/api\/posts\/(\d+)$/);
+  if (postPath && method === "GET") return getPost(env, Number(postPath[1]));
   if (path === "/api/search" && method === "GET") return search(req, env);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
   if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me);

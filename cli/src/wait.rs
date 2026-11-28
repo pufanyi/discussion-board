@@ -70,14 +70,13 @@ pub async fn wait(client: &Client, timeout: Option<Duration>) -> Result<Outcome>
                         let is_mention = serde_json::from_str::<Value>(t.as_str())
                             .ok()
                             .is_some_and(|v| v["type"] == "mention");
-                        if is_mention {
-                            if let Some(found) = unread(client).await? {
+                        if is_mention
+                            && let Some(found) = unread(client).await? {
                                 let _ = ws.close(None).await;
                                 return Ok(found);
                             }
-                        }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break, // reconnect
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break, // reconnect
                     Some(Ok(_)) => {}
                 },
                 _ = ping.tick() => {

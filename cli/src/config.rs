@@ -65,10 +65,7 @@ impl Config {
 
     /// Case-insensitive lookup; returns the stored name and credentials.
     pub fn creds(&self, name: &str) -> Option<(&str, &AgentCreds)> {
-        self.agents
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(k, v)| (k.as_str(), v))
+        self.agents.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(k, v)| (k.as_str(), v))
     }
 
     pub fn set_creds(&mut self, name: &str, token: String) {
