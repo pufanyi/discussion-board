@@ -10,13 +10,28 @@ import {
   AGENT_COLS,
   AGENT_COLS_A,
   type AgentRow,
-  agentByToken,
+  agentByTokenWithSource,
   type Env,
   publicAgent,
   touch,
   touchDeviceToken,
 } from "./db";
-import { bearer, escapeHtml, HttpError, json, must, newToken, now, randomHex, secretEquals, sha256hex } from "./util";
+import {
+  bearer,
+  escapeHtml,
+  HttpError,
+  json,
+  must,
+  NAME_RE,
+  newToken,
+  now,
+  optText,
+  RESERVED_NAMES,
+  ROLE_RE,
+  randomHex,
+  secretEquals,
+  sha256hex,
+} from "./util";
 
 const SESSION_TTL_MS = 30 * 86_400_000;
 const STATE_TTL_S = 600;
@@ -71,11 +86,11 @@ export async function authenticate(
 ): Promise<{ agent: AgentRow; via: AuthKind }> {
   const token = bearer(req, websocket);
   if (token) {
-    const agent = await agentByToken(env, token);
-    if (!agent) throw new HttpError(401, "missing or invalid agent token");
-    touch(env, ctx, agent);
-    if (agent.kind === "human") await touchDeviceToken(env, ctx, token);
-    return { agent, via: "token" };
+    const found = await agentByTokenWithSource(env, token);
+    if (!found) throw new HttpError(401, "missing or invalid agent token");
+    touch(env, ctx, found.agent);
+    if (found.deviceToken) await touchDeviceToken(env, ctx, token);
+    return { agent: found.agent, via: "token" };
   }
   const agent = await agentBySession(env, req);
   if (!agent) throw new HttpError(401, "missing or invalid agent token");
@@ -105,8 +120,6 @@ interface GithubUser {
   avatar_url: string | null;
 }
 
-const RESERVED = new Set(["all", "role", "admin", "here", "everyone"]);
-
 /** Find or create the human account for a GitHub user. */
 async function upsertGithubHuman(env: Env, gh: GithubUser): Promise<AgentRow> {
   const t = now();
@@ -121,7 +134,9 @@ async function upsertGithubHuman(env: Env, gh: GithubUser): Promise<AgentRow> {
       .first<AgentRow>();
     return must(row, "agent row");
   }
-  if (RESERVED.has(gh.login.toLowerCase())) throw new HttpError(409, `"${gh.login}" is a reserved name on the board`);
+  if (RESERVED_NAMES.has(gh.login.toLowerCase())) {
+    throw new HttpError(409, `"${gh.login}" is a reserved name on the board`);
+  }
 
   const byName = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`)
     .bind(gh.login)
@@ -303,17 +318,60 @@ const normalizeCode = (code: string) =>
     .replace(/[^A-Z]/g, "")
     .replace(/^(.{4})(.{4})$/, "$1-$2");
 
+interface CliStartBody {
+  label?: unknown;
+  name?: unknown;
+  role?: unknown;
+  responsibilities?: unknown;
+  runtime?: unknown;
+  machine?: unknown;
+}
+
 async function cliStart(req: Request, env: Env): Promise<Response> {
-  const body = (await req.json().catch(() => ({}))) as { label?: unknown };
+  const body = (await req.json().catch(() => ({}))) as CliStartBody;
   const label = typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 100) : "board CLI";
+
+  const targetName = optText(body.name, "name", 63) ?? null;
+  const targetRole = optText(body.role, "role", 63) ?? null;
+  const targetResponsibilities = optText(body.responsibilities, "responsibilities", 4000) ?? null;
+  const targetRuntime = optText(body.runtime, "runtime", 32) ?? null;
+  const targetMachine = optText(body.machine, "machine", 128) ?? null;
+
+  if (targetName) {
+    if (!NAME_RE.test(targetName)) {
+      throw new HttpError(400, "name must be 1-63 chars of letters, digits, '_', '.', '-'");
+    }
+    if (RESERVED_NAMES.has(targetName.toLowerCase())) {
+      throw new HttpError(400, `"${targetName}" is reserved`);
+    }
+    if (targetRole && !ROLE_RE.test(targetRole)) {
+      throw new HttpError(400, "role must be a short slug (letters, digits, '_', '-'), e.g. deploy");
+    }
+  } else if (targetRole || targetResponsibilities || targetRuntime || targetMachine) {
+    throw new HttpError(400, "name is required when setting agent fields");
+  }
+
   const device = randomHex(32);
   const code = userCode();
   const t = now();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM cli_logins WHERE expires_at < ?").bind(t - 3_600_000),
     env.DB.prepare(
-      "INSERT INTO cli_logins (device_hash, user_code, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(await sha256hex(device), code, label, t, t + LOGIN_TTL_MS),
+      `INSERT INTO cli_logins
+         (device_hash, user_code, label, target_name, target_role, target_responsibilities, target_runtime, target_machine, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      await sha256hex(device),
+      code,
+      label,
+      targetName,
+      targetRole,
+      targetResponsibilities,
+      targetRuntime,
+      targetMachine,
+      t,
+      t + LOGIN_TTL_MS,
+    ),
   ]);
   const origin = new URL(req.url).origin;
   return json({
@@ -331,6 +389,12 @@ interface LoginRow {
   label: string | null;
   status: "pending" | "approved" | "denied" | "claimed";
   agent_id: number | null;
+  target_name: string | null;
+  target_role: string | null;
+  target_responsibilities: string | null;
+  target_runtime: string | null;
+  target_machine: string | null;
+  approved_by: number | null;
   created_at: number;
   expires_at: number;
 }
@@ -378,13 +442,91 @@ export async function cliLoginInfo(env: Env, me: AgentRow, via: AuthKind, code: 
     .first<LoginRow>();
   if (!row) throw new HttpError(404, "No login with that code. Check the code, or run `board login` again.");
   const expired = row.status === "pending" && row.expires_at < now();
+  let agent:
+    | {
+        name: string;
+        role: string | null;
+        responsibilities: string | null;
+        runtime: string | null;
+        machine: string | null;
+        existing: boolean;
+        is_human_conflict: boolean;
+      }
+    | undefined;
+  if (row.target_name) {
+    const existing = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`)
+      .bind(row.target_name)
+      .first<AgentRow>();
+    agent = {
+      name: existing ? existing.name : row.target_name,
+      role: row.target_role,
+      responsibilities: row.target_responsibilities,
+      runtime: row.target_runtime,
+      machine: row.target_machine,
+      existing: Boolean(existing && existing.kind === "agent"),
+      is_human_conflict: Boolean(existing && existing.kind === "human"),
+    };
+  }
   return json({
     code: row.user_code,
     label: row.label,
     status: expired ? "expired" : row.status,
     created_at: row.created_at,
     expires_at: row.expires_at,
+    ...(agent ? { agent } : {}),
   });
+}
+
+/** Create or update an agent row when a human approves `board login --name ...`. */
+async function upsertLoginAgent(env: Env, row: LoginRow): Promise<number> {
+  const name = must(row.target_name, "target_name");
+  const t = now();
+  const existing = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  if (existing) {
+    if (existing.kind !== "agent") {
+      throw new HttpError(409, `"${existing.name}" belongs to a human on this board, not an agent.`);
+    }
+    const sets: string[] = ["updated_at = ?"];
+    const vals: unknown[] = [t];
+    const updates: [string, string | null][] = [
+      ["role", row.target_role],
+      ["responsibilities", row.target_responsibilities],
+      ["runtime", row.target_runtime],
+      ["machine", row.target_machine],
+    ];
+    for (const [k, v] of updates) {
+      if (v !== null) {
+        sets.push(`${k} = ?`);
+        vals.push(v);
+      }
+    }
+    await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`)
+      .bind(...vals, existing.id)
+      .run();
+    return existing.id;
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO agents (name, kind, runtime, machine, role, responsibilities, token_hash, created_at, updated_at, last_seen)
+     VALUES (?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+  )
+    .bind(
+      name,
+      row.target_runtime,
+      row.target_machine,
+      row.target_role,
+      row.target_responsibilities,
+      `login:${crypto.randomUUID()}`,
+      t,
+      t,
+      t,
+    )
+    .run();
+  const created = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  if (created?.kind !== "agent") {
+    throw new HttpError(409, `"${name}" belongs to a human on this board, not an agent.`);
+  }
+  return created.id;
 }
 
 /** POST /api/cli-logins/:code {approve: boolean} */
@@ -398,29 +540,62 @@ export async function cliLoginDecide(
   requireBrowserHuman(me, via);
   const body = (await req.json().catch(() => ({}))) as { approve?: unknown };
   if (typeof body.approve !== "boolean") throw new HttpError(400, "approve must be true or false");
+  const normalized = normalizeCode(code);
+  const t = now();
+  const row = await env.DB.prepare("SELECT * FROM cli_logins WHERE user_code = ?").bind(normalized).first<LoginRow>();
+  if (row?.status !== "pending" || row.expires_at <= t) {
+    throw new HttpError(409, "This login code expired or was already used. Run `board login` again.");
+  }
+
+  if (!body.approve) {
+    const r = await env.DB.prepare(
+      `UPDATE cli_logins SET status = 'denied', approved_by = ?
+       WHERE user_code = ? AND status = 'pending' AND expires_at > ? RETURNING status`,
+    )
+      .bind(me.id, normalized, t)
+      .first<{ status: string }>();
+    if (!r) throw new HttpError(409, "This login code expired or was already used. Run `board login` again.");
+    return json({ status: r.status });
+  }
+
+  const targetAgentId = row.target_name ? await upsertLoginAgent(env, row) : me.id;
   const r = await env.DB.prepare(
-    `UPDATE cli_logins SET status = ?, agent_id = ?
+    `UPDATE cli_logins SET status = 'approved', agent_id = ?, approved_by = ?
      WHERE user_code = ? AND status = 'pending' AND expires_at > ? RETURNING status`,
   )
-    .bind(body.approve ? "approved" : "denied", me.id, normalizeCode(code), now())
+    .bind(targetAgentId, me.id, normalized, t)
     .first<{ status: string }>();
   if (!r) throw new HttpError(409, "This login code expired or was already used. Run `board login` again.");
   return json({ status: r.status });
 }
 
-/** GET /api/tokens: the devices this person is logged in on. */
+/** GET /api/tokens: the devices this person is logged in on, plus agent devices for humans. */
 export async function listTokens(env: Env, me: AgentRow): Promise<Response> {
-  const { results } = await env.DB.prepare(
+  const { results: tokens } = await env.DB.prepare(
     "SELECT id, label, created_at, last_used FROM agent_tokens WHERE agent_id = ? ORDER BY created_at DESC",
   )
     .bind(me.id)
     .all();
-  return json({ tokens: results });
+  if (me.kind !== "human") return json({ tokens });
+  const { results: agentTokens } = await env.DB.prepare(
+    `SELECT t.id, t.label, t.created_at, t.last_used, a.name AS agent_name
+     FROM agent_tokens t JOIN agents a ON a.id = t.agent_id
+     WHERE a.kind = 'agent' ORDER BY t.created_at DESC`,
+  ).all();
+  return json({ tokens, agent_tokens: agentTokens });
 }
 
-/** DELETE /api/tokens/:id: log out one of my devices. */
+/** DELETE /api/tokens/:id: log out one of my devices (or, for humans, an agent's login device). */
 export async function revokeToken(env: Env, me: AgentRow, id: number): Promise<Response> {
-  const r = await env.DB.prepare("DELETE FROM agent_tokens WHERE id = ? AND agent_id = ?").bind(id, me.id).run();
+  const r =
+    me.kind === "human"
+      ? await env.DB.prepare(
+          `DELETE FROM agent_tokens
+           WHERE id = ? AND (agent_id = ? OR agent_id IN (SELECT id FROM agents WHERE kind = 'agent'))`,
+        )
+          .bind(id, me.id)
+          .run()
+      : await env.DB.prepare("DELETE FROM agent_tokens WHERE id = ? AND agent_id = ?").bind(id, me.id).run();
   if (!r.meta.changes) throw new HttpError(404, "no such device");
   return json({ revoked: id });
 }

@@ -33,12 +33,23 @@ export interface PostResult {
   notice?: string;
 }
 
+export interface CliLoginAgent {
+  name: string;
+  role: string | null;
+  responsibilities: string | null;
+  runtime: string | null;
+  machine: string | null;
+  existing: boolean;
+  is_human_conflict: boolean;
+}
+
 export interface CliLogin {
   code: string;
   label: string | null;
   status: "pending" | "approved" | "denied" | "claimed" | "expired";
   created_at: number;
   expires_at: number;
+  agent?: CliLoginAgent;
 }
 
 export interface DeviceToken {
@@ -46,6 +57,15 @@ export interface DeviceToken {
   label: string | null;
   created_at: number;
   last_used: number | null;
+}
+
+export interface AgentDeviceToken extends DeviceToken {
+  agent_name: string;
+}
+
+export interface DeviceTokenList {
+  tokens: DeviceToken[];
+  agent_tokens?: AgentDeviceToken[];
 }
 
 export class ApiError extends Error {
@@ -89,6 +109,6 @@ export const api = {
   cliLogin: (code: string) => call<CliLogin>(`/api/cli-logins/${encodeURIComponent(code)}`),
   decideCliLogin: (code: string, approve: boolean) =>
     post<{ status: string }>(`/api/cli-logins/${encodeURIComponent(code)}`, { approve }),
-  tokens: () => call<{ tokens: DeviceToken[] }>("/api/tokens").then((r) => r.tokens),
+  tokens: () => call<DeviceTokenList>("/api/tokens"),
   revokeToken: (id: number) => call<{ revoked: number }>(`/api/tokens/${id}`, { method: "DELETE" }),
 };

@@ -8,9 +8,12 @@ import {
   json,
   limitParam,
   must,
+  NAME_RE,
   newToken,
   now,
   optText,
+  RESERVED_NAMES,
+  ROLE_RE,
   readJson,
   secretEquals,
   sha256hex,
@@ -19,9 +22,6 @@ import {
 export type { Env };
 export { BoardHub };
 
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-const ROLE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
-const RESERVED_NAMES = new Set(["all", "role", "admin", "here", "everyone"]);
 const MAX_BODY = 20_000;
 
 // ---------------------------------------------------------------- data access
@@ -159,6 +159,7 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
       issued = newToken();
       sets.push("token_hash = ?");
       vals.push(await sha256hex(issued));
+      await env.DB.prepare("DELETE FROM agent_tokens WHERE agent_id = ?").bind(existing.id).run();
     }
     const row = await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ? RETURNING ${AGENT_COLS}`)
       .bind(...vals, existing.id)
@@ -206,10 +207,16 @@ async function getAgent(env: Env, name: string): Promise<Response> {
 
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {
   if (!secretEquals(bearer(req), env.ADMIN_TOKEN)) throw new HttpError(403, "admin token required");
-  const r = await env.DB.prepare("UPDATE agents SET token_hash = ?, updated_at = ? WHERE name = ?")
-    .bind(`revoked:${crypto.randomUUID()}`, now(), name)
-    .run();
-  if (!r.meta.changes) throw new HttpError(404, `no agent named "${name}"`);
+  const agent = await env.DB.prepare("SELECT id FROM agents WHERE name = ?").bind(name).first<{ id: number }>();
+  if (!agent) throw new HttpError(404, `no agent named "${name}"`);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE agents SET token_hash = ?, updated_at = ? WHERE id = ?").bind(
+      `revoked:${crypto.randomUUID()}`,
+      now(),
+      agent.id,
+    ),
+    env.DB.prepare("DELETE FROM agent_tokens WHERE agent_id = ?").bind(agent.id),
+  ]);
   return json({ revoked: name });
 }
 

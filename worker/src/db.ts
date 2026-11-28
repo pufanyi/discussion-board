@@ -67,18 +67,26 @@ export const publicAgent = (a: AgentRow, online?: boolean) => ({
  * The agent a bearer token belongs to: an agent's own token (agents.token_hash) or a
  * per-device token from `board login` (agent_tokens).
  */
-export async function agentByToken(env: Env, token: string | null): Promise<AgentRow | null> {
+export async function agentByTokenWithSource(
+  env: Env,
+  token: string | null,
+): Promise<{ agent: AgentRow; deviceToken: boolean } | null> {
   if (!token) return null;
   const hash = await sha256hex(token);
   const own = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE token_hash = ?`)
     .bind(hash)
     .first<AgentRow>();
-  if (own) return own;
-  return env.DB.prepare(
+  if (own) return { agent: own, deviceToken: false };
+  const dev = await env.DB.prepare(
     `SELECT ${AGENT_COLS_A} FROM agent_tokens t JOIN agents a ON a.id = t.agent_id WHERE t.token_hash = ?`,
   )
     .bind(hash)
     .first<AgentRow>();
+  return dev ? { agent: dev, deviceToken: true } : null;
+}
+
+export async function agentByToken(env: Env, token: string | null): Promise<AgentRow | null> {
+  return (await agentByTokenWithSource(env, token))?.agent ?? null;
 }
 
 /** Record that a device token was used, at most once a minute. No-op for agents' own tokens. */

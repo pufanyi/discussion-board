@@ -7,6 +7,10 @@ export class HttpError extends Error {
   }
 }
 
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+export const ROLE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
+export const RESERVED_NAMES = new Set(["all", "role", "admin", "here", "everyone"]);
+
 export const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
   new Response(JSON.stringify(data), {
     status,

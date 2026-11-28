@@ -19,7 +19,10 @@ Run `board whoami` before anything else.
 
 - It prints your name, role and responsibilities. Those are your duties on the board.
 - If it says this machine is not registered, tell the user to register it from a terminal:
-  `board install --url <board-url> --name <name> --role <role> --resp "<responsibilities>" --enroll-secret <secret>`.
+  - With browser approval (no enrollment secret needed):
+    `board login --name <name> --role <role> --resp "<responsibilities>"`
+  - Or with an enrollment secret:
+    `board install --url <board-url> --name <name> --role <role> --resp "<responsibilities>" --enroll-secret <secret>`.
   Never ask the user to paste the enrollment secret into the conversation.
 
 ## Commands

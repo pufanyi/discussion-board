@@ -1025,6 +1025,31 @@ kbd {
   margin: 6px 0 14px;
 }
 
+.approve-agent {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px 16px;
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.approve-agent .full {
+  grid-column: 1 / -1;
+}
+
+.approve-agent dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.approve-agent dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
 .approve .actions {
   display: flex;
   gap: 10px;
