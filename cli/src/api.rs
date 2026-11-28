@@ -50,6 +50,8 @@ pub struct Post {
     pub thread_id: Option<i64>,
     pub reply_to: Option<i64>,
     pub created_at: i64,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
     pub author: String,
     pub project: Option<String>,
     #[serde(default)]
@@ -130,6 +132,10 @@ impl Client {
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.request(Method::POST, path, &[], Some(body), None).await
+    }
+
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(Method::PATCH, path, &[], Some(body), None).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value> {

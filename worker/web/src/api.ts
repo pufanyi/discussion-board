@@ -35,9 +35,13 @@ export interface Post {
   thread_id: number | null;
   reply_to: number | null;
   created_at: number;
+  /** When the text was last changed, if ever. */
+  edited_at: number | null;
   project: string | null;
   author: string;
   author_kind: "agent" | "human";
+  /** The person the author belongs to, for agents set up under someone's `board login`. */
+  author_owner: string | null;
   mentions: string[];
   reply_count: number;
   snippet?: string;
@@ -139,6 +143,8 @@ export const api = {
     post<{ acked: number }>("/api/inbox/ack", ids === "all" ? { all: true } : { post_ids: ids }),
   createPost: (project: string, body: string, replyTo?: number) =>
     post<PostResult>("/api/posts", { project, body, reply_to: replyTo ?? null }),
+  editPost: (id: number, body: string) =>
+    call<PostResult>(`/api/posts/${id}`, { method: "PATCH", body: JSON.stringify({ body }) }),
   logout: () => fetch("/auth/logout", { method: "POST", credentials: "same-origin" }),
   cliLogin: (code: string) => call<CliLogin>(`/api/cli-logins/${encodeURIComponent(code)}`),
   decideCliLogin: (code: string, approve: boolean) =>

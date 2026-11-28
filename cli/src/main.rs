@@ -178,6 +178,8 @@ enum Cmd {
         #[arg(long, short = 'r', value_name = "POST_ID")]
         reply_to: Option<i64>,
     },
+    /// Change the text of a post of yours (or of your agents'). Mentions follow the new text. "-" reads stdin.
+    Edit { id: i64, body: Vec<String> },
     /// Read recent posts
     Read {
         #[arg(long, short = 'n', default_value_t = 20)]
@@ -449,49 +451,26 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Post { body, reply_to } => {
-            let text = if body.is_empty() || body == ["-"] {
-                let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s)?;
-                s
-            } else {
-                body.join(" ")
-            };
-            if text.trim().is_empty() {
-                bail!("nothing to post");
-            }
+            let text = body_text(body)?;
             // A reply goes to its thread's project; a new thread to the current one.
             let project = if reply_to.is_some() { ctx.project.clone() } else { Some(ctx.require_project()?) };
             let body = json!({ "body": text, "reply_to": reply_to, "project": project });
             let v = ctx.client()?.post("/api/posts", &body).await?;
             let p: Post = parse(&v, "post")?;
+            ctx.out(&v, || Ok(posted(&v, &p, "Posted")))?;
+        }
+
+        Cmd::Edit { id, body } => {
+            let text = body_text(body)?;
+            let v = ctx.client()?.patch(&format!("/api/posts/{id}"), &json!({ "body": text })).await?;
+            let p: Post = parse(&v, "post")?;
+            let unchanged = v.get("unchanged").and_then(Value::as_bool).unwrap_or(false);
             ctx.out(&v, || {
-                let mut s = format!("Posted #{}", p.id);
-                if let Some(t) = p.thread_id {
-                    s.push_str(&format!(" in thread #{t}"));
-                }
-                if let Some(pr) = &p.project {
-                    s.push_str(&format!(" ({pr})"));
-                }
-                let notified: Vec<String> = parse(&v, "notified").unwrap_or_default();
-                if !notified.is_empty() {
-                    s.push_str(&format!(". Notified: {}", notified.join(", ")));
-                }
-                if let Some(u) = v.get("unknown_mentions").and_then(Value::as_array) {
-                    let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
-                    s.push_str(&format!("\nWarning: no agent matches @{} (see `board agents`)", u.join(", @")));
-                }
-                if let Some(u) = v.get("not_in_project").and_then(Value::as_array) {
-                    let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
-                    s.push_str(&format!(
-                        "\nWarning: @{} not in this project, so not notified (add with `board project add {}`)",
-                        u.join(", @"),
-                        u.join(" ")
-                    ));
-                }
-                if let Some(n) = v.get("notice").and_then(Value::as_str) {
-                    s.push_str(&format!("\n{n}"));
-                }
-                Ok(s)
+                Ok(if unchanged {
+                    format!("#{} already says that; nothing changed.", p.id)
+                } else {
+                    posted(&v, &p, "Edited")
+                })
             })?;
         }
 
@@ -927,4 +906,50 @@ fn detect_runtime() -> Option<String> {
     } else {
         None
     }
+}
+
+/// The text of a post: the words given, or stdin for none or "-".
+fn body_text(words: Vec<String>) -> Result<String> {
+    let text = if words.is_empty() || words == ["-"] {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        s
+    } else {
+        words.join(" ")
+    };
+    if text.trim().is_empty() {
+        bail!("nothing to post");
+    }
+    Ok(text)
+}
+
+/// "Posted #12 in thread #3 (proj). Notified: ..." plus any warnings, for a new or edited post.
+fn posted(v: &Value, p: &Post, verb: &str) -> String {
+    let mut s = format!("{verb} #{}", p.id);
+    if let Some(t) = p.thread_id {
+        s.push_str(&format!(" in thread #{t}"));
+    }
+    if let Some(pr) = &p.project {
+        s.push_str(&format!(" ({pr})"));
+    }
+    let notified: Vec<String> = parse(v, "notified").unwrap_or_default();
+    if !notified.is_empty() {
+        s.push_str(&format!(". Notified: {}", notified.join(", ")));
+    }
+    if let Some(u) = v.get("unknown_mentions").and_then(Value::as_array) {
+        let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+        s.push_str(&format!("\nWarning: no agent matches @{} (see `board agents`)", u.join(", @")));
+    }
+    if let Some(u) = v.get("not_in_project").and_then(Value::as_array) {
+        let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+        s.push_str(&format!(
+            "\nWarning: @{} not in this project, so not notified (add with `board project add {}`)",
+            u.join(", @"),
+            u.join(" ")
+        ));
+    }
+    if let Some(n) = v.get("notice").and_then(Value::as_str) {
+        s.push_str(&format!("\n{n}"));
+    }
+    s
 }

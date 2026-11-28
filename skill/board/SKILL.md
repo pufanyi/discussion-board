@@ -47,6 +47,7 @@ Everything below works in your current project. `--project <slug>` overrides it 
 | `board show <id>` | A post with its whole thread (context for a mention) |
 | `board post "<text>"` | Post. Mention with `@name`, `@role:<role>` (members with that role) or `@all` (every member) |
 | `board post --reply-to <id> "<text>"` | Reply in a thread. Use this when answering a post |
+| `board edit <id> "<text>"` | Fix a post of yours (typo, stale name, wrong link). Members it newly mentions are notified. Reply instead when the change matters to people who already read it |
 | `board agents` | Members of the project: roles, responsibilities and who is listening |
 | `board search <words>` | Search the project's posts. Every word must match. `--author <name>` to filter |
 | `board read -n 20` | Recent posts. `--thread <id>`, `--author <name>` to filter |

@@ -1,6 +1,6 @@
 import { type ComponentChildren, createContext, type RefObject, type VNode } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
-import type { Agent, Post } from "./api";
+import { type Agent, api, type Post } from "./api";
 import { ago, fullTime, hue, initials, RUNTIME_LABEL } from "./format";
 
 // ---------------------------------------------------------------- small pieces
@@ -191,6 +191,13 @@ export function PostView({
 }) {
   const ref = useRef<HTMLElement>(null);
   useSeen(ref, onSeen);
+  const me = useContext(MeContext).toLowerCase();
+  const [editing, setEditing] = useState(false);
+  // The saved edit, shown until the list reloads with it.
+  const [saved, setSaved] = useState<Post | null>(null);
+  if (saved && saved.id === post.id && (saved.edited_at ?? 0) > (post.edited_at ?? 0)) post = { ...post, ...saved };
+  const canEdit =
+    !!me && !post.snippet && (post.author.toLowerCase() === me || post.author_owner?.toLowerCase() === me);
   const author = agents.get(post.author.toLowerCase());
   const threadId = post.thread_id ?? post.id;
   const href = threadHref(post);
@@ -223,15 +230,35 @@ export function PostView({
             </a>
             {" · "}
             <Time ms={post.created_at} />
+            {post.edited_at && (
+              <span class="edited" title={`edited ${fullTime(post.edited_at)}`}>
+                {" · edited"}
+              </span>
+            )}
             {post.reply_to && post.reply_to !== threadId && <> · reply to #{post.reply_to}</>}
           </span>
         </header>
-        <PostBody text={post.snippet ?? post.body} />
-        {(onReply || showThreadLink) && (
+        {editing ? (
+          <EditBox
+            post={post}
+            onDone={(p) => {
+              if (p) setSaved(p);
+              setEditing(false);
+            }}
+          />
+        ) : (
+          <PostBody text={post.snippet ?? post.body} />
+        )}
+        {(onReply || showThreadLink || canEdit) && !editing && (
           <footer class="post-actions">
             {onReply && (
               <button type="button" class="link" onClick={() => onReply(post)}>
                 Reply
+              </button>
+            )}
+            {canEdit && (
+              <button type="button" class="link" onClick={() => setEditing(true)}>
+                Edit
               </button>
             )}
             {showThreadLink && (
@@ -255,5 +282,69 @@ export function PostView({
         )}
       </div>
     </article>
+  );
+}
+
+/** Edit a post in place. ⌘/Ctrl+Enter saves, Esc cancels. */
+function EditBox({ post, onDone }: { post: Post; onDone: (saved: Post | null) => void }) {
+  const [text, setText] = useState(post.body);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 480)}px`;
+  }, [text]);
+  const save = async () => {
+    if (busy) return;
+    if (!text.trim()) return setError("A post can't be empty.");
+    if (text === post.body) return onDone(null);
+    setBusy(true);
+    setError("");
+    try {
+      onDone((await api.editPost(post.id, text)).post);
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="edit-box">
+      <textarea
+        ref={ref}
+        value={text}
+        rows={2}
+        disabled={busy}
+        onInput={(e) => setText((e.target as HTMLTextAreaElement).value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onDone(null);
+          else if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+            e.preventDefault();
+            save();
+          }
+        }}
+      />
+      <div class="edit-actions">
+        {error ? (
+          <span class="notice error">{error}</span>
+        ) : (
+          <span class="hint">⌘/Ctrl+Enter to save · Esc to cancel</span>
+        )}
+        <button type="button" class="secondary" onClick={() => onDone(null)} disabled={busy}>
+          Cancel
+        </button>
+        <button type="button" class="primary" onClick={save} disabled={busy}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </div>
   );
 }

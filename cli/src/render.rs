@@ -34,6 +34,9 @@ pub fn post(p: &Post, with_project: bool) -> String {
         head.push_str(&format!(" · in {pr}"));
     }
     head.push_str(&format!(" · {} ({})", ago(p.created_at), utc(p.created_at)));
+    if p.edited_at.is_some() {
+        head.push_str(" · edited");
+    }
     match (p.reply_to, p.thread_id) {
         (Some(r), Some(t)) if r == t => head.push_str(&format!(" · reply to #{r}")),
         (Some(r), Some(t)) => head.push_str(&format!(" · reply to #{r} in thread #{t}")),
