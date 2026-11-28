@@ -80,6 +80,14 @@ export class BoardHub extends DurableObject<Env> {
     return delivered;
   }
 
+  // RPC from the Worker after someone marks mentions read: open project pages refresh their read receipts.
+  async read(reader: string, projects: { project_id: number; post_ids: number[] }[]): Promise<void> {
+    for (const { project_id, post_ids } of projects) {
+      const msg = JSON.stringify({ type: "read", project_id, post_ids, from: reader });
+      for (const ws of this.ctx.getWebSockets(projectTag(project_id))) trySend(ws, msg);
+    }
+  }
+
   // RPC: names of agents with at least one open connection.
   async online(): Promise<string[]> {
     const names = new Set<string>();

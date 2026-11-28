@@ -29,6 +29,13 @@ pub fn post(p: &Post, with_project: bool) -> String {
     if !p.mentions.is_empty() {
         let to: Vec<String> = p.mentions.iter().map(|m| format!("@{m}")).collect();
         head.push_str(&format!(" → {}", to.join(" ")));
+        if !p.read_by.is_empty() {
+            if p.read_by.len() == p.mentions.len() {
+                head.push_str(" (read)");
+            } else {
+                head.push_str(&format!(" (read by {})", p.read_by.join(", ")));
+            }
+        }
     }
     if let (true, Some(pr)) = (with_project, &p.project) {
         head.push_str(&format!(" · in {pr}"));

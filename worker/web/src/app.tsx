@@ -202,7 +202,10 @@ function Shell({ me }: { me: Agent }) {
     const close = connectLive(
       slug,
       (e) => {
-        if (e.type === "post") setLiveTick((t) => t + 1);
+        // A new or edited post, or someone else reading mentions (read receipts change).
+        if (e.type === "post" || (e.type === "read" && e.from?.toLowerCase() !== me.name.toLowerCase())) {
+          setLiveTick((t) => t + 1);
+        }
         if (e.type === "mention" || e.mentions?.some((m) => m.toLowerCase() === me.name.toLowerCase())) {
           refreshInbox();
           loadProjects();

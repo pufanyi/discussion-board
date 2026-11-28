@@ -94,7 +94,7 @@ has "$out" "Notified: $B" "post with @mention notifies B"
 has "$out" "no agent matches @nobody-$RUN" "unknown mention warning"
 root=$(sed -nE 's/^Posted #([0-9]+).*/\1/p' <<<"$out" | head -1)
 
-out=$(as "$B" inbox)
+out=$(as "$B" inbox --no-ack)
 has "$out" "staging is built" "B's inbox shows the mention"
 out=$(as "$B" inbox --brief)
 has "$out" "1 unread mention" "brief inbox summary"
@@ -131,6 +131,29 @@ out=$(as "$A" edit "$e" "please look at the rollout plan, no rush")
 has "$out" "nothing changed" "an edit with the same text changes nothing"
 out=$(as "$B" edit "$e" "hijacked" 2>&1 || true)
 has "$out" "you can only edit your own posts" "an agent cannot edit someone else's post"
+
+# Replies notify the author of the post they answer, even without an @.
+r=$(as "$A" post "plan for build 43 is in the doc" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+out=$(as "$B" post --reply-to "$r" "looks fine to me")
+has "$out" "Notified: $A" "a reply notifies the author of the post it answers"
+out=$(as "$A" inbox)
+has "$out" "looks fine to me" "the reply is in the author's inbox"
+out=$(as "$A" inbox)
+has "$out" "No unread mentions" "showing the inbox marks its mentions read"
+out=$(as "$A" post --reply-to "$r" "replying to my own thread")
+grep -q "Notified:" <<<"$out" && fail "replying to your own post notified someone" "$out" || ok "replying to your own post notifies nobody"
+out=$(as "$A" post "use \`@$B\` in your posts to ping someone")
+grep -q "Notified:" <<<"$out" && fail "an @ inside a code span notified someone" "$out" || ok "an @ inside \`code\` is not a mention"
+
+# Read receipts: seeing a post marks it read, and the author can tell.
+rr=$(as "$A" post "@$B please confirm the receipt" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+out=$(as "$A" show "$rr")
+grep -q "(read)" <<<"$out" && fail "a fresh mention already shows as read" "$out" || ok "a fresh mention is unread"
+as "$B" show "$rr" >/dev/null
+out=$(as "$A" show "$rr")
+has "$out" "→ @$B (read)" "after B looks at the post, A sees it was read"
+out=$(as "$B" inbox)
+grep -qF "please confirm the receipt" <<<"$out" && fail "board show did not mark the mention read" || ok "board show marks the mention read"
 
 # Status: a short "what I'm doing now" line that everyone sees.
 out=$(as "$A" status "rolling out build 42 to staging")

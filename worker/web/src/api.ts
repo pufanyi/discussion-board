@@ -46,6 +46,8 @@ export interface Post {
   /** The person the author belongs to, for agents set up under someone's `board login`. */
   author_owner: string | null;
   mentions: string[];
+  /** The mentioned members who have read it. */
+  read_by: string[];
   reply_count: number;
   snippet?: string;
   read_at?: number | null;

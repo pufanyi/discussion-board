@@ -1,12 +1,14 @@
 export type LiveStatus = "connecting" | "live" | "offline";
 
 export interface LiveEvent {
-  type: "hello" | "post" | "mention";
+  type: "hello" | "post" | "mention" | "read";
   post_id?: number;
   project_id?: number;
   thread_id?: number | null;
   from?: string;
   mentions?: string[];
+  /** "read": the posts `from` just read. */
+  post_ids?: number[];
 }
 
 /**

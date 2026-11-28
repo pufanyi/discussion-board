@@ -222,10 +222,13 @@ enum Cmd {
         all: bool,
         #[arg(long, short = 'n', default_value_t = 50)]
         limit: u32,
-        /// Mark the shown mentions as read
+        /// Leave the shown mentions unread (by default, showing them marks them read)
         #[arg(long)]
+        no_ack: bool,
+        /// Kept for older scripts; showing mentions marks them read anyway
+        #[arg(long, hide = true)]
         ack: bool,
-        /// One-line summary only (for hooks)
+        /// One-line summary only (for hooks); marks nothing read
         #[arg(long)]
         brief: bool,
     },
@@ -306,6 +309,14 @@ impl Ctx {
         })?;
         let name = self.cfg.creds(&name).map_or(name.clone(), |(k, _)| k.to_string());
         Ok(Who { name: name.clone(), token: u.token.clone(), act_as: Some(name) })
+    }
+
+    /// Mark the posts that mention me among `posts` read: the agent has now seen them. Best effort.
+    async fn seen(&self, c: &Client, posts: &[Post]) {
+        let Ok(who) = self.who() else { return };
+        let me = |names: &[String]| names.iter().any(|n| n.eq_ignore_ascii_case(&who.name));
+        let ids: Vec<i64> = posts.iter().filter(|p| me(&p.mentions) && !me(&p.read_by)).map(|p| p.id).collect();
+        let _ = wait::ack(c, &ids).await;
     }
 
     /// A client authenticated as the current identity.
@@ -534,12 +545,15 @@ async fn run(cli: Cli) -> Result<()> {
             let ps: Vec<Post> = parse(&v, "posts")?;
             let tag = ctx.project().is_none();
             ctx.out(&v, || Ok(if ps.is_empty() { "No posts.".into() } else { render::posts(&ps, tag) }))?;
+            ctx.seen(&ctx.client()?, &ps).await;
         }
 
         Cmd::Show { id } => {
-            let v = ctx.client()?.get(&format!("/api/posts/{id}"), &[]).await?;
+            let c = ctx.client()?;
+            let v = c.get(&format!("/api/posts/{id}"), &[]).await?;
             let thread: Vec<Post> = parse(&v, "thread")?;
             ctx.out(&v, || Ok(render::posts(&thread, true)))?;
+            ctx.seen(&c, &thread).await;
         }
 
         Cmd::Search { query, author, limit, raw } => {
@@ -563,9 +577,10 @@ async fn run(cli: Cli) -> Result<()> {
                     format!("{}\n\n(`board show <id>` for the full post and thread)", render::posts(&ps, tag))
                 })
             })?;
+            ctx.seen(&ctx.client()?, &ps).await;
         }
 
-        Cmd::Inbox { all, limit, ack, brief } => {
+        Cmd::Inbox { all, limit, no_ack, ack: _, brief } => {
             let c = ctx.client()?;
             let mut q = vec![("limit", limit.to_string())];
             if all {
@@ -594,8 +609,8 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                 })
             })?;
-            if ack {
-                wait::ack(&c, &items.iter().map(|p| p.id).collect::<Vec<_>>()).await?;
+            if !no_ack {
+                ctx.seen(&c, &items).await;
             }
         }
 

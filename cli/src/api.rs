@@ -61,6 +61,9 @@ pub struct Post {
     pub project: Option<String>,
     #[serde(default)]
     pub mentions: Vec<String>,
+    /// The mentioned members who have read it.
+    #[serde(default)]
+    pub read_by: Vec<String>,
     #[serde(default)]
     pub reply_count: i64,
     pub snippet: Option<String>,
