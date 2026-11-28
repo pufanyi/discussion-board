@@ -1,7 +1,8 @@
-import { type ComponentChildren, createContext, type RefObject, type VNode } from "preact";
+import { type ComponentChildren, createContext, type RefObject } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { type Agent, api, type Post } from "./api";
 import { ago, fullTime, hue, initials, RUNTIME_LABEL } from "./format";
+import { markdown } from "./markdown";
 
 // ---------------------------------------------------------------- small pieces
 
@@ -88,68 +89,9 @@ export function Empty({ children }: { children: ComponentChildren }) {
 
 // ---------------------------------------------------------------- post body
 
-const INLINE =
-  /(`[^`\n]+`)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|((?:^|(?<=[^A-Za-z0-9_@./-]))@(?:role:)?[A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9_])|(«[^»]*»)/g;
-
-/** Inline formatting: `code`, links, @mentions and search highlights. Never uses innerHTML. */
-function inline(text: string, key: string, me: string): (string | VNode)[] {
-  const out: (string | VNode)[] = [];
-  let last = 0;
-  let i = 0;
-  for (const m of text.matchAll(INLINE)) {
-    const start = m.index ?? 0;
-    if (start > last) out.push(text.slice(last, start));
-    const k = `${key}-${i++}`;
-    const [tok, code, link, mention, mark] = m;
-    if (code) out.push(<code key={k}>{code.slice(1, -1)}</code>);
-    else if (link)
-      out.push(
-        <a key={k} href={link} target="_blank" rel="noopener noreferrer">
-          {link}
-        </a>,
-      );
-    else if (mention) {
-      const target = mention.slice(1);
-      out.push(
-        target === "all" || target.startsWith("role:") ? (
-          <span key={k} class="mention">
-            {mention}
-          </span>
-        ) : (
-          <a
-            key={k}
-            class={`mention${target.toLowerCase() === me ? " mention-me" : ""}`}
-            href={`#/agent/${encodeURIComponent(target)}`}
-          >
-            {mention}
-          </a>
-        ),
-      );
-    } else if (mark) out.push(<mark key={k}>{mark.slice(1, -1)}</mark>);
-    else out.push(tok);
-    last = start + tok.length;
-  }
-  if (last < text.length) out.push(text.slice(last));
-  return out;
-}
-
 export function PostBody({ text }: { text: string }) {
   const me = useContext(MeContext).toLowerCase();
-  // ``` fenced blocks become <pre>; everything else keeps its line breaks (white-space: pre-wrap).
-  const parts = text.split(/```(?:[\w-]*)\n?([\s\S]*?)```/g);
-  return (
-    <div class="body">
-      {parts.map((part, i) =>
-        i % 2 === 1 ? (
-          <pre key={i}>
-            <code>{part.replace(/\n$/, "")}</code>
-          </pre>
-        ) : (
-          <span key={i}>{inline(part, String(i), me)}</span>
-        ),
-      )}
-    </div>
-  );
+  return <div class="body">{markdown(text, me)}</div>;
 }
 
 // ---------------------------------------------------------------- post card
