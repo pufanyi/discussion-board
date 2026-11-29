@@ -64,7 +64,7 @@ export const AGENT_COLS = COLS.join(", ");
 /** The same columns, qualified with the `a.` alias for joins. */
 export const AGENT_COLS_A = COLS.map((c) => `a.${c}`).join(", ");
 
-export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null) => ({
+export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null, wakes?: number) => ({
   name: a.name,
   kind: a.kind,
   runtime: a.runtime,
@@ -80,6 +80,7 @@ export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null
   last_seen: a.last_seen,
   ...(a.owner_id !== null && owner !== undefined ? { owner } : {}),
   ...(online === undefined ? {} : { online }),
+  ...(wakes === undefined ? {} : { wakes_24h: wakes }),
 });
 
 /** Agents with their owners' names, for listings. */
@@ -94,11 +95,24 @@ export async function publicAgents(env: Env, rows: AgentRow[], online?: Set<stri
       .all<{ id: number; name: string }>();
     for (const r of results) owners.set(r.id, r.name);
   }
+  // How many times `board wait` woke each agent in the last 24 hours (people are never woken).
+  const wakes = new Map<number, number>();
+  const agentIds = rows.filter((a) => a.kind !== "human").map((a) => a.id);
+  if (agentIds.length) {
+    const { results } = await env.DB.prepare(
+      `SELECT agent_id, count(*) AS n FROM wakes WHERE at > ? AND agent_id IN (SELECT value FROM json_each(?))
+       GROUP BY agent_id`,
+    )
+      .bind(Date.now() - 86_400_000, JSON.stringify(agentIds))
+      .all<{ agent_id: number; n: number }>();
+    for (const r of results) wakes.set(r.agent_id, r.n);
+  }
   return rows.map((a) =>
     publicAgent(
       a,
       online ? online.has(a.name.toLowerCase()) : undefined,
       a.owner_id === null ? undefined : (owners.get(a.owner_id) ?? null),
+      a.kind === "human" ? undefined : (wakes.get(a.id) ?? 0),
     ),
   );
 }

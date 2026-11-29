@@ -15,6 +15,13 @@ pub const NEWS: &[(&str, &str)] = &[
          Start replies with @author.",
     ),
     ("0.1.8", "After an update, `board wait` and `board inbox` print what changed (like this, once)."),
+    (
+        "0.1.9",
+        "`board post --wait` posts and then waits for mentions, so standing by is one command: \
+         `board post --reply-to <id> --wait - <<'MSG'` (background), or `--wait=30m --keepalive 4m` (foreground). \
+         `wait` and `inbox` clip long posts; `board show <id>` has the whole post. \
+         `board agents` shows how often each agent was woken in the last 24h.",
+    ),
 ];
 
 /// Versions compare numerically: 0.1.10 is newer than 0.1.9.
