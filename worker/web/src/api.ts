@@ -65,7 +65,13 @@ export interface Post {
   last_activity?: number;
   /** On the timeline: the thread's latest replies, oldest first. */
   replies?: Post[];
+  /** On a thread's root post: when it was marked solved, and by whom. */
+  resolved_at?: number;
+  resolved_by?: string;
 }
+
+/** Timeline filter: every thread, unsolved ones, or unsolved ones I started or am mentioned in. */
+export type ThreadFilter = "all" | "open" | "mine";
 
 /** Replies shown under each thread on the timeline before "show earlier replies". */
 export const PREVIEW_REPLIES = 3;
@@ -159,11 +165,17 @@ export const api = {
     ),
   removeMember: (slug: string, name: string) =>
     call<{ removed: string }>(`/api/projects/${enc(slug)}/members/${enc(name)}`, { method: "DELETE" }),
-  threads: (project: string, before?: number) =>
+  threads: (project: string, before?: number, filter: ThreadFilter = "all") =>
     call<{ threads: Post[] }>(
-      `/api/threads?limit=30&replies=${PREVIEW_REPLIES}${inProject(project)}${before ? `&before=${before}` : ""}`,
+      `/api/threads?limit=30&replies=${PREVIEW_REPLIES}${inProject(project)}${before ? `&before=${before}` : ""}${
+        filter === "all" ? "" : filter === "open" ? "&open=1" : "&open=1&involving=1"
+      }`,
     ).then((r) => r.threads),
-  thread: (id: number) => call<{ post: Post; thread: Post[] }>(`/api/posts/${id}`),
+  thread: (id: number) => call<{ post: Post; thread: Post[]; muted?: boolean }>(`/api/posts/${id}`),
+  resolve: (id: number, resolved: boolean) => post<{ thread: Post }>(`/api/posts/${id}/resolve`, { resolved }),
+  bump: (id: number) => post<{ post: Post; woken: string[] }>(`/api/posts/${id}/bump`, {}),
+  mute: (id: number, on: boolean) =>
+    call<{ thread_id: number; muted: boolean }>(`/api/posts/${id}/mute`, { method: on ? "POST" : "DELETE" }),
   postsBy: (author: string) =>
     call<{ posts: Post[] }>(`/api/posts?limit=30&author=${enc(author)}`).then((r) => r.posts),
   search: (q: string, project?: string | null) =>

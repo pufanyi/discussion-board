@@ -106,6 +106,16 @@ pub struct Post {
     /// For a reply in the inbox: the post it answers.
     #[serde(default)]
     pub parent: Option<Parent>,
+    /// On a thread's root post: when it was marked solved, and by whom.
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    /// In thread listings: the time of the newest post, and the latest replies.
+    #[serde(default)]
+    pub last_activity: Option<i64>,
+    #[serde(default)]
+    pub replies: Vec<Post>,
 }
 
 #[derive(Debug, Deserialize)]

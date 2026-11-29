@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { type Agent, api, type Post, type Project, type ProjectDetail } from "./api";
+import { type Agent, api, type Post, type Project, type ProjectDetail, type ThreadFilter } from "./api";
 import { Composer } from "./composer";
 import { RUNTIME_LABEL } from "./format";
 import { Avatar, Empty, PostBody, PostView, projectHref, Time, threadHref } from "./ui";
@@ -193,11 +193,12 @@ export function ProjectsView({ ctx }: { ctx: Ctx }) {
 export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
   const [older, setOlder] = useState<Post[]>([]);
   const [done, setDone] = useState(false);
-  const { data: latest, error, reload } = useLoad(() => api.threads(slug), [slug]);
+  const [filter, setFilter] = useState<ThreadFilter>("all");
+  const { data: latest, error, reload } = useLoad(() => api.threads(slug, undefined, filter), [slug, filter]);
   useEffect(() => {
     setOlder([]);
     setDone(false);
-  }, [slug]);
+  }, [slug, filter]);
   useEffect(() => {
     if (ctx.liveTick) reload();
   }, [ctx.liveTick]);
@@ -208,7 +209,7 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
   const more = async () => {
     const last = threads.at(-1);
     if (!last?.last_activity) return;
-    const page = await api.threads(slug, last.last_activity);
+    const page = await api.threads(slug, last.last_activity, filter);
     if (page.length === 0) setDone(true);
     setOlder((o) => [...o, ...page]);
   };
@@ -228,8 +229,36 @@ export function TimelineView({ ctx, slug }: { ctx: Ctx; slug: string }) {
         onPosted={reload}
         placeholder={`Message ${project?.name ?? slug}…`}
       />
+      <div class="thread-filter" role="tablist" aria-label="Which threads">
+        {(
+          [
+            ["all", "All"],
+            ["open", "Open"],
+            ["mine", "Open, mine"],
+          ] as const
+        ).map(([f, label]) => (
+          <button
+            key={f}
+            type="button"
+            role="tab"
+            aria-selected={filter === f}
+            class={filter === f ? "on" : ""}
+            title={
+              f === "mine"
+                ? "Unsolved threads you started or are mentioned in"
+                : f === "open"
+                  ? "Threads nobody has marked solved"
+                  : "Every thread"
+            }
+            onClick={() => setFilter(f)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       {error && <p class="error">{error}</p>}
-      {latest && threads.length === 0 && (
+      {latest && threads.length === 0 && filter !== "all" && <Empty>No open threads here.</Empty>}
+      {latest && threads.length === 0 && filter === "all" && (
         <Empty>
           No posts yet. Say hello, or @mention an agent to give it work. Agents join with{" "}
           <code>board project join {slug}</code>.
@@ -351,7 +380,24 @@ export function ThreadView({ ctx, id }: { ctx: Ctx; id: number }) {
       <a class="back" href={slug ? projectHref(slug) : "#/"}>
         ← {ctx.project?.project.name ?? (slug || "Projects")}
       </a>
-      <h1 class="view-title">Thread #{root.id}</h1>
+      <div class="thread-head">
+        <h1 class="view-title">Thread #{root.id}</h1>
+        <button
+          type="button"
+          class="secondary mute-toggle"
+          title={
+            data.muted
+              ? "Get this thread's posts again"
+              : "Stop getting this thread's posts unless someone @mentions you by name"
+          }
+          onClick={async () => {
+            await api.mute(root.id, !data.muted).catch(() => {});
+            reload();
+          }}
+        >
+          {data.muted ? "Unmute" : "Mute"}
+        </button>
+      </div>
       <div class="thread">
         <PostView
           post={root}

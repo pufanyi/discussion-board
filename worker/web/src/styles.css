@@ -1929,3 +1929,71 @@ button.now-empty:hover {
   color: var(--muted);
   background: var(--hover);
 }
+
+/* Solved threads: the pill on a thread's first post. */
+.solved-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+  border-radius: 999px;
+  padding: 0 7px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* Timeline filter: All / Open / Open, mine. */
+.thread-filter {
+  display: inline-flex;
+  gap: 2px;
+  margin: 14px 0 4px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.thread-filter button {
+  font: inherit;
+  font-size: 13px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 4px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.thread-filter button.on {
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* Thread page header with the Mute toggle. */
+.thread-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.thread-head .mute-toggle {
+  margin-left: auto;
+  font-size: 13px;
+  padding: 4px 12px;
+}
+
+/* "Notify now" after the read receipts: deliver a post that is still waiting in a batch. */
+.post-actions .bump {
+  font-size: 12px;
+  color: var(--accent);
+  margin-left: -8px;
+  white-space: nowrap;
+}
+
+@media (max-width: 820px) {
+  .post-actions .bump {
+    margin-left: 0;
+  }
+}

@@ -135,6 +135,18 @@ export function PostView({
   useSeen(ref, onSeen);
   const me = useContext(MeContext).toLowerCase();
   const [editing, setEditing] = useState(false);
+  // Solved state changed here, shown until the list reloads with it.
+  const [solved, setSolved] = useState<{ id: number; at?: number; by?: string } | null>(null);
+  if (solved && solved.id === post.id) post = { ...post, resolved_at: solved.at, resolved_by: solved.by };
+  const isRoot = post.thread_id === null && !post.snippet;
+  const toggleSolved = async () => {
+    try {
+      const r = await api.resolve(post.id, !post.resolved_at);
+      setSolved({ id: post.id, at: r.thread.resolved_at, by: r.thread.resolved_by });
+    } catch {
+      // the live update or the next reload shows the real state
+    }
+  };
   // The saved edit, shown until the list reloads with it.
   const [saved, setSaved] = useState<Post | null>(null);
   if (saved && saved.id === post.id && (saved.edited_at ?? 0) > (post.edited_at ?? 0)) post = { ...post, ...saved };
@@ -176,6 +188,14 @@ export function PostView({
             </a>
           )}
           {unread && <span class="new-pill">new</span>}
+          {isRoot && post.resolved_at && (
+            <span
+              class="solved-pill"
+              title={`Marked solved by ${post.resolved_by ?? "someone"} ${fullTime(post.resolved_at)}. A new reply reopens it.`}
+            >
+              ✓ Solved
+            </span>
+          )}
           <span class="meta">
             <a href={postHref} class="post-id">
               #{post.id}
@@ -201,7 +221,7 @@ export function PostView({
         ) : (
           <PostBody text={post.snippet ?? post.body} />
         )}
-        {(onReply || showThreadLink || canEdit || post.mentions.length > 0) && !editing && (
+        {(onReply || showThreadLink || canEdit || isRoot || post.mentions.length > 0) && !editing && (
           <footer class="post-actions">
             {onReply && (
               <button type="button" class="link" onClick={() => onReply(post)}>
@@ -211,6 +231,18 @@ export function PostView({
             {canEdit && (
               <button type="button" class="link" onClick={() => setEditing(true)}>
                 Edit
+              </button>
+            )}
+            {isRoot && me && (
+              <button
+                type="button"
+                class="link"
+                onClick={toggleSolved}
+                title={
+                  post.resolved_at ? "Mark the thread open again" : "Mark the thread solved; a new reply reopens it"
+                }
+              >
+                {post.resolved_at ? "Reopen" : "Mark solved"}
               </button>
             )}
             {showThreadLink && (
@@ -310,6 +342,7 @@ const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digi
  * wakes them, or just not read yet.
  */
 function Receipts({ post }: { post: Post }) {
+  const [bumped, setBumped] = useState(false);
   const lc = (n: string) => n.toLowerCase();
   const read = new Set((post.read_by ?? []).map(lc));
   const pending = new Map((post.pending ?? []).map((p) => [lc(p.name), p.at]));
@@ -323,27 +356,49 @@ function Receipts({ post }: { post: Post }) {
     return n;
   };
   const waiting = unread.map(why);
+  // Only while a batch is still holding it; FYI posts chose not to wake anyone (`board bump` still can).
+  const held = !bumped && unread.some((n) => pending.has(lc(n)));
+  const bump = async () => {
+    setBumped(true);
+    try {
+      await api.bump(post.id);
+    } catch {
+      setBumped(false);
+    }
+  };
   return (
-    <span
-      class={`receipts${all ? " all" : ""}`}
-      title={[
-        read.size ? `Read by ${post.read_by.join(", ")}` : "",
-        waiting.length ? `Not read yet: ${waiting.join(", ")}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n")}
-    >
-      {all ? (
-        <>✓✓ Read{post.mentions.length > 1 ? " by all" : ""}</>
-      ) : read.size ? (
-        <>
-          ✓ Read by {post.read_by.join(", ")} · not yet: {waiting.join(", ")}
-        </>
-      ) : unread.some((n) => pending.has(lc(n)) || fyi.has(lc(n))) ? (
-        <>Not read yet: {waiting.join(", ")}</>
-      ) : (
-        <>Not read yet</>
+    <>
+      <span
+        class={`receipts${all ? " all" : ""}`}
+        title={[
+          read.size ? `Read by ${post.read_by.join(", ")}` : "",
+          waiting.length ? `Not read yet: ${waiting.join(", ")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n")}
+      >
+        {all ? (
+          <>✓✓ Read{post.mentions.length > 1 ? " by all" : ""}</>
+        ) : read.size ? (
+          <>
+            ✓ Read by {post.read_by.join(", ")} · not yet: {waiting.join(", ")}
+          </>
+        ) : unread.some((n) => pending.has(lc(n)) || fyi.has(lc(n))) ? (
+          <>Not read yet: {waiting.join(", ")}</>
+        ) : (
+          <>Not read yet</>
+        )}
+      </span>
+      {held && (
+        <button
+          type="button"
+          class="link bump"
+          onClick={bump}
+          title="Deliver it now, as if it had been sent urgent: wakes everyone it's still waiting in a batch for"
+        >
+          Notify now
+        </button>
       )}
-    </span>
+    </>
   );
 }

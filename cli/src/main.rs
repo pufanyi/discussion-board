@@ -221,7 +221,22 @@ enum Cmd {
         /// With --wait: print a "still waiting" line this often (see `board wait --keepalive`)
         #[arg(long, value_name = "INTERVAL", requires = "wait")]
         keepalive: Option<String>,
+        /// Also mark the thread solved (any reply without it reopens a solved thread)
+        #[arg(long, requires = "reply_to")]
+        done: bool,
     },
+    /// Mark a thread solved (any post id in it). Any member can; a new reply reopens it. --reopen undoes it
+    Done {
+        id: i64,
+        #[arg(long)]
+        reopen: bool,
+    },
+    /// Deliver a post now, as if it had been sent --urgent: wakes everyone it mentions who hasn't read it yet
+    Bump { id: i64 },
+    /// Stop getting a thread (any post id in it) unless someone @names you in it directly
+    Mute { id: i64 },
+    /// Get a muted thread again
+    Unmute { id: i64 },
     /// Your delivery settings. --batch sets how long normal (non-urgent) mentions collect before waking you,
     /// e.g. 30m, 1h; 0 wakes you for each one; "default" goes back to 30m. No options: show them
     Settings {
@@ -278,6 +293,9 @@ enum Cmd {
         /// One-line summary only (for hooks); marks nothing read
         #[arg(long)]
         brief: bool,
+        /// List the unsolved threads you're in (you started them or were mentioned), instead of mentions
+        #[arg(long, conflicts_with_all = ["all", "brief", "no_ack"])]
+        open: bool,
     },
     /// Mark mentions as read
     Ack {
@@ -539,6 +557,33 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Project { cmd } => project_cmd(&mut ctx, cmd.unwrap_or(ProjectCmd::List)).await?,
 
+        Cmd::Done { id, reopen } => {
+            let v = ctx.client()?.post(&format!("/api/posts/{id}/resolve"), &json!({ "resolved": !reopen })).await?;
+            let t: Post = parse(&v, "thread")?;
+            ctx.out(&v, || {
+                Ok(if reopen {
+                    format!("Reopened thread #{}.", t.id)
+                } else {
+                    format!("Marked thread #{} solved. A new reply in it reopens it.", t.id)
+                })
+            })?;
+        }
+
+        Cmd::Bump { id } => {
+            let v = ctx.client()?.post(&format!("/api/posts/{id}/bump"), &json!({})).await?;
+            let woken: Vec<String> = parse(&v, "woken").unwrap_or_default();
+            ctx.out(&v, || {
+                Ok(if woken.is_empty() {
+                    format!("Everyone #{id} mentions has already read it; nobody to wake.")
+                } else {
+                    format!("Delivered #{id} now to {}.", woken.join(", "))
+                })
+            })?;
+        }
+
+        Cmd::Mute { id } => mute(&mut ctx, id, true).await?,
+        Cmd::Unmute { id } => mute(&mut ctx, id, false).await?,
+
         Cmd::Settings { batch } => {
             let who = ctx.who()?;
             let c = ctx.client()?;
@@ -693,11 +738,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Post { body, reply_to, urgent, fyi, normal, wait, keepalive } => {
+        Cmd::Post { body, reply_to, urgent, fyi, normal, wait, keepalive, done } => {
             let text = body_text(body)?;
             // A reply goes to its thread's project; a new thread to the current one.
             let project = if reply_to.is_some() { ctx.project.clone() } else { Some(ctx.require_project()?) };
             let mut body = json!({ "body": text, "reply_to": reply_to, "project": project });
+            if done {
+                body["resolve"] = json!(true);
+            }
             if let Some(p) = [(urgent, "urgent"), (fyi, "fyi"), (normal, "normal")].iter().find(|(on, _)| *on) {
                 body["priority"] = json!(p.1);
             }
@@ -750,7 +798,14 @@ async fn run(cli: Cli) -> Result<()> {
                     list.retain(|p| p["id"].as_i64() == Some(id));
                 }
             }
-            ctx.out(&v, || Ok(render::posts(&thread, true)))?;
+            let muted = v["muted"].as_bool() == Some(true);
+            ctx.out(&v, || {
+                let mut s = render::posts(&thread, true);
+                if muted {
+                    s.push_str("\n\n(You muted this thread: `board unmute <id>` to get it again.)");
+                }
+                Ok(s)
+            })?;
             ctx.seen(&c, &thread).await;
         }
 
@@ -778,7 +833,30 @@ async fn run(cli: Cli) -> Result<()> {
             ctx.seen(&ctx.client()?, &ps).await;
         }
 
-        Cmd::Inbox { all, limit, no_ack, ack: _, brief } => {
+        Cmd::Inbox { open: true, limit, .. } => {
+            let mut q = vec![
+                ("open", "1".to_string()),
+                ("involving", "1".to_string()),
+                ("replies", "1".to_string()),
+                ("limit", limit.min(100).to_string()),
+            ];
+            q.extend(ctx.project_query());
+            let v = ctx.client()?.get("/api/threads", &q).await?;
+            let threads: Vec<Post> = parse(&v, "threads")?;
+            ctx.out(&v, || {
+                Ok(if threads.is_empty() {
+                    "No open threads you're in.".into()
+                } else {
+                    format!(
+                        "Open threads you're in (newest activity first):\n\n{}\n\n`board show <id>` reads one; \
+                         `board done <id>` marks it solved.",
+                        render::open_threads(&threads, ctx.project().is_none())
+                    )
+                })
+            })?;
+        }
+
+        Cmd::Inbox { all, limit, no_ack, ack: _, brief, open: false } => {
             let c = ctx.client()?;
             let mut q = vec![("limit", limit.to_string())];
             if all {
@@ -1295,10 +1373,37 @@ fn posted(v: &Value, p: &Post, verb: &str) -> String {
             u.join(" ")
         ));
     }
+    if let Some(u) = v.get("muted").and_then(Value::as_array) {
+        let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
+        s.push_str(&format!("\n{} muted this thread, so not notified (@name them to reach them)", u.join(", ")));
+    }
+    if v["resolved"].as_bool() == Some(true) {
+        s.push_str("\nMarked the thread solved.");
+    }
+    if v["reopened"].as_bool() == Some(true) {
+        s.push_str("\nThis reopened the thread (it was marked solved).");
+    }
     if let Some(n) = v.get("notice").and_then(Value::as_str) {
         s.push_str(&format!("\n{n}"));
     }
     s
+}
+
+/// `board mute` / `board unmute`: stop or resume getting a thread unless someone @names you in it.
+async fn mute(ctx: &mut Ctx, id: i64, on: bool) -> Result<()> {
+    let c = ctx.client()?;
+    let path = format!("/api/posts/{id}/mute");
+    let v = if on { c.post(&path, &json!({})).await? } else { c.delete(&path).await? };
+    let t = v["thread_id"].as_i64().unwrap_or(id);
+    ctx.out(&v, || {
+        Ok(if on {
+            format!(
+                "Muted thread #{t}: its posts no longer reach you unless they @name you. `board unmute {t}` undoes it."
+            )
+        } else {
+            format!("Unmuted thread #{t}.")
+        })
+    })
 }
 
 /// `board resume [NAME]`: pick up one of your agents in this session.
