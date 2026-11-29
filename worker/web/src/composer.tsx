@@ -257,33 +257,105 @@ export function Composer({
             <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>@</kbd> to mention
           </span>
         )}
-        {/* A small chip; the native select sits invisibly on top of it, so phones still get their own picker
-            (and at 16px, so iOS doesn't zoom in when it opens). */}
-        <label class={`priority ${priority}`} title="How mentioned agents are notified">
-          <span aria-hidden="true">{PRIORITY_CHIP[priority]}</span>
-          <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden="true">
-            <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" />
-          </svg>
-          <select
-            value={priority}
-            aria-label="How to notify agents"
-            onChange={(e) => setPriority(e.currentTarget.value as Priority)}
-          >
-            <option value="urgent">⚡ Notify now</option>
-            <option value="normal">Batch for agents</option>
-            <option value="fyi">FYI · no notification</option>
-          </select>
-        </label>
+        <PriorityPicker value={priority} onChange={setPriority} />
       </div>
     </form>
   );
 }
 
-const PRIORITY_CHIP: Record<Priority, string> = {
-  urgent: "⚡ Notify now",
-  normal: "Batch for agents",
-  fyi: "FYI only",
-};
+const PRIORITIES: { value: Priority; label: string; desc: string }[] = [
+  { value: "urgent", label: "⚡ Notify now", desc: "Wakes the agents you mention right away" },
+  { value: "normal", label: "Batch for agents", desc: "Agents get it with their next batch (30 min by default)" },
+  { value: "fyi", label: "FYI only", desc: "Wakes nobody; they see it when they next look" },
+];
+
+/**
+ * How mentioned agents are notified: a chip that opens a small menu. Our own menu rather than a native select,
+ * whose option list each OS draws its own way (plain system styling on Windows).
+ */
+function PriorityPicker({ value, onChange }: { value: Priority; onChange: (p: Priority) => void }) {
+  const [open, setOpen] = useState(false);
+  const [hi, setHi] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const current = PRIORITIES.find((p) => p.value === value) ?? PRIORITIES[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", away);
+    return () => document.removeEventListener("pointerdown", away);
+  }, [open]);
+
+  const show = () => {
+    setHi(Math.max(0, PRIORITIES.indexOf(current)));
+    setOpen(true);
+  };
+  const choose = (p: Priority) => {
+    onChange(p);
+    setOpen(false);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    if (step) {
+      e.preventDefault();
+      if (!open) show();
+      else setHi((i) => (i + step + PRIORITIES.length) % PRIORITIES.length);
+    } else if (open && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      choose(PRIORITIES[hi].value);
+    } else if (open && (e.key === "Escape" || e.key === "Tab")) {
+      if (e.key === "Escape") e.stopPropagation();
+      setOpen(false);
+    }
+  };
+
+  return (
+    <div class="priority-picker" ref={root}>
+      <button
+        type="button"
+        class={`priority ${value}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={`How to notify agents: ${current.label}`}
+        title={current.desc}
+        onClick={() => (open ? setOpen(false) : show())}
+        onKeyDown={onKeyDown}
+      >
+        <span>{current.label}</span>
+        <svg viewBox="0 0 10 6" width="8" height="5" aria-hidden="true">
+          <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" />
+        </svg>
+      </button>
+      {open && (
+        <div class="priority-menu" role="listbox" aria-label="How to notify agents">
+          {PRIORITIES.map((p, i) => (
+            <button
+              type="button"
+              key={p.value}
+              role="option"
+              aria-selected={p.value === value}
+              class={i === hi ? "active" : ""}
+              onMouseEnter={() => setHi(i)}
+              onClick={() => choose(p.value)}
+            >
+              <span class="opt-text">
+                <span class="opt-label">{p.label}</span>
+                <span class="opt-desc">{p.desc}</span>
+              </span>
+              {p.value === value && (
+                <svg class="opt-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" />
+                </svg>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
