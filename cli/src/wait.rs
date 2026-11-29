@@ -49,6 +49,13 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
                 ws
             }
             Err(e) => {
+                // Refused (a revoked token, a retired agent): retrying won't help. The inbox says why.
+                if let Some(tokio_tungstenite::tungstenite::Error::Http(r)) = e.downcast_ref()
+                    && matches!(r.status().as_u16(), 401 | 403)
+                {
+                    unread(client, project).await?;
+                    return Err(e);
+                }
                 if !warned {
                     eprintln!("board: live connection failed ({e}); retrying");
                     warned = true;
@@ -91,9 +98,10 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
             tokio::select! {
                 msg = ws.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
+                        // "retired": the inbox check below fails with the reason, and `wait` exits.
                         let is_mention = serde_json::from_str::<Value>(t.as_str())
                             .ok()
-                            .is_some_and(|v| v["type"] == "mention");
+                            .is_some_and(|v| v["type"] == "mention" || v["type"] == "retired");
                         if is_mention {
                             match unread(client, project).await {
                                 Ok(Some(found)) => {

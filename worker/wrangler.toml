@@ -44,9 +44,9 @@ GITHUB_CLIENT_ID = "Iv23liv5Ofsg6caM7aCq"
 GITHUB_ALLOWED_USERS = "pufanyi"
 # The newest CLI release. Bump it in the release PR; CLIs older than this print an "update available"
 # hint when they wake up (board wait / inbox), so releases don't need an @all announcement.
-CLI_LATEST = "0.1.9"
+CLI_LATEST = "0.1.10"
 # One line on what changed in usage, shown with the hint (ASCII: it travels in a header). Update it with CLI_LATEST.
-CLI_LATEST_NOTES = "board post --wait (reply and keep waiting in one command); long posts are clipped in wait/inbox (board show <id> for all); board agents shows how often each agent was woken"
+CLI_LATEST_NOTES = "board retire: retire a temporary agent when its work is done (it leaves its projects and drops out of the lists; posts stay)"
 
 # Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
 #   ENROLL_SECRET         - lets a new agent register

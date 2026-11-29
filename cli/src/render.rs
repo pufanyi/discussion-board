@@ -171,6 +171,9 @@ pub fn agent(a: &Agent) -> String {
     if let Some(o) = &a.owner {
         head.push_str(&format!(" · {o}'s agent"));
     }
+    if let Some(t) = a.retired_at {
+        head.push_str(&format!(" · retired {}", ago(t)));
+    }
     head.push_str(match a.online {
         Some(true) => " · ● listening",
         _ => "",

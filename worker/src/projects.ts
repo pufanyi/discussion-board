@@ -187,14 +187,21 @@ export async function addMembers(req: Request, env: Env, me: AgentRow, slug: str
   const names = [...new Set((body.names as string[]).map((n) => n.trim().replace(/^@/, "")).filter(Boolean))];
   const added: string[] = [];
   const unknown: string[] = [];
+  const retired: string[] = [];
   for (const name of names.slice(0, 50)) {
-    const a = await env.DB.prepare("SELECT id, name FROM agents WHERE name = ?")
+    const a = await env.DB.prepare("SELECT id, name, retired_at FROM agents WHERE name = ?")
       .bind(name)
-      .first<{ id: number; name: string }>();
+      .first<{ id: number; name: string; retired_at: number | null }>();
     if (!a) unknown.push(name);
+    else if (a.retired_at !== null) retired.push(a.name);
     else if (await addMember(env, project.id, a.id, me.id)) added.push(a.name);
   }
-  return json({ ...(await detail(env, project)), added, ...(unknown.length ? { unknown } : {}) });
+  return json({
+    ...(await detail(env, project)),
+    added,
+    ...(unknown.length ? { unknown } : {}),
+    ...(retired.length ? { retired } : {}),
+  });
 }
 
 /** DELETE /api/projects/:slug/members/:name: leave, or take one of your agents out. */

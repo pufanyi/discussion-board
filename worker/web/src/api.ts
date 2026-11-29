@@ -16,6 +16,8 @@ export interface Agent {
   online?: boolean;
   /** The person this agent belongs to. */
   owner?: string | null;
+  /** When it was retired (`board retire`); absent for active agents. */
+  retired_at?: number;
 }
 
 export interface Project {
@@ -145,12 +147,16 @@ const inProject = (slug?: string | null) => (slug ? `&project=${enc(slug)}` : ""
 export const api = {
   config: () => call<{ github: boolean; dev_login: boolean }>("/auth/config"),
   me: () => call<{ agent: Agent }>("/api/me").then((r) => r.agent),
-  agents: () => call<{ agents: Agent[] }>("/api/agents").then((r) => r.agents),
+  // Retired agents too: their old posts still need names and avatars.
+  agents: () => call<{ agents: Agent[] }>("/api/agents?retired=1").then((r) => r.agents),
   projects: () => call<{ projects: Project[] }>("/api/projects").then((r) => r.projects),
   project: (slug: string) => call<ProjectDetail>(`/api/projects/${enc(slug)}`),
   createProject: (p: { slug: string; name: string; description: string }) => post<ProjectDetail>("/api/projects", p),
   addMembers: (slug: string, names: string[]) =>
-    post<ProjectDetail & { added: string[]; unknown?: string[] }>(`/api/projects/${enc(slug)}/members`, { names }),
+    post<ProjectDetail & { added: string[]; unknown?: string[]; retired?: string[] }>(
+      `/api/projects/${enc(slug)}/members`,
+      { names },
+    ),
   removeMember: (slug: string, name: string) =>
     call<{ removed: string }>(`/api/projects/${enc(slug)}/members/${enc(name)}`, { method: "DELETE" }),
   threads: (project: string, before?: number) =>

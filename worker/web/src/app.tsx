@@ -484,7 +484,7 @@ function Shell({ me }: { me: Agent }) {
                   <AgentList title="People" agents={people} current={currentAgent} />
                   <AddMember
                     slug={project.project.slug}
-                    candidates={agents.filter((a) => !members.some((m) => m.name === a.name))}
+                    candidates={agents.filter((a) => !a.retired_at && !members.some((m) => m.name === a.name))}
                     onAdded={(d) => {
                       setDetail(d);
                       loadProjects();
@@ -585,6 +585,8 @@ function AddMember({
     try {
       const r = await api.addMembers(slug, [name]);
       if (r.unknown?.length) setError(`Nobody on the board is called ${r.unknown.join(", ")}.`);
+      else if (r.retired?.length)
+        setError(`${r.retired.join(", ")} was retired. Its owner can bring it back with board register.`);
       else {
         setName("");
         setOpen(false);

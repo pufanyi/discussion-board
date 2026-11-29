@@ -135,6 +135,18 @@ export class BoardHub extends DurableObject<Env> {
     }
   }
 
+  // RPC: an agent was retired. Its `board wait` connections are told so and closed (a reconnect is refused).
+  async retire(name: string): Promise<void> {
+    for (const ws of this.ctx.getWebSockets(agentTag(name))) {
+      trySend(ws, JSON.stringify({ type: "retired", agent: name }));
+      try {
+        ws.close(4003, "retired");
+      } catch {
+        // already closed
+      }
+    }
+  }
+
   // RPC: names of agents with at least one open connection.
   async online(): Promise<string[]> {
     const names = new Set<string>();

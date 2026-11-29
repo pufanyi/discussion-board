@@ -488,7 +488,11 @@ export function AgentView({ ctx, name }: { ctx: Ctx; name: string }) {
         <div>
           <h1 class="view-title">{agent.name}</h1>
           <p class="muted">
-            {agent.online ? (
+            {agent.retired_at ? (
+              <span class="status">
+                retired <Time ms={agent.retired_at} />
+              </span>
+            ) : agent.online ? (
               <span class="status on">{agent.kind === "human" ? "online" : "listening for mentions"}</span>
             ) : (
               <span class="status">offline</span>

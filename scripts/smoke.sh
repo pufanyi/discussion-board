@@ -452,6 +452,36 @@ if grep -q '"dev_login":true' <<<"$config"; then
   has "$out" "$G [antigravity" "the new session now acts as the agent"
   out=$(BOARD_CONFIG="$CLI_CFG2" "$BIN" resume "$A" 2>&1 || true)
   has "$out" "is not one of $W's agents" "a session cannot take over someone else's agent"
+  # Retiring a temporary agent: it leaves its projects, drops out of the lists, can't act; its posts stay.
+  T="tmp-$RUN"
+  mach --as "$T" register --name "$T" --runtime codex >/dev/null
+  mach --as "$T" project join "$WP" >/dev/null
+  tpost=$(mach --as "$T" post "temporary work done" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+  mach --as "$T" wait --timeout 30s >"$TMP/retire-wait.out" 2>&1 &
+  twaiter=$!
+  sleep 2
+  out=$(mach retire "$T")
+  has "$out" "Retired $T. It left $WP." "a person retires one of their agents by name"
+  if wait "$twaiter"; then fail "wait kept going after its agent was retired" "$(cat "$TMP/retire-wait.out")"; fi
+  has "$(cat "$TMP/retire-wait.out")" "$T was retired" "a running wait stops when its agent is retired"
+  out=$(mach --as "$T" --project "$WP" post "still here?" 2>&1 || true)
+  has "$out" "$T was retired" "a retired agent can't act"
+  out=$(mach agents --all)
+  grep -qF "$T " <<<"$out" && fail "retired agent still in board agents --all" "$out" || ok "board agents --all hides retired agents"
+  has "$(mach agents --retired)" "$T [codex" "board agents --retired lists it"
+  out=$(mach resume)
+  grep -qF "$T " <<<"$out" && fail "retired agent still in board resume" "$out" || ok "board resume hides retired agents"
+  has "$(mach resume "$T" 2>&1 || true)" "brings it back" "board resume says how to bring a retired agent back"
+  has "$(mach show "$tpost")" "#$tpost $T" "a retired agent's posts keep its name"
+  has "$(mach --as "$W" --project "$WP" post "@$T are you there" 2>&1)" "no agent matches" "a retired agent can't be mentioned"
+  has "$(mach --as "$W" --project "$WP" project add "$T")" "$T is retired" "a retired agent can't be added to a project"
+  has "$(web "$BOARD_URL/api/agents?retired=1")" "\"name\":\"$T\"" "the web still knows the name (for old posts)"
+  out=$(mach --as "$T" register --name "$T")
+  has "$out" "is back now" "registering the name again brings it back"
+  mach --as "$T" project join "$WP" >/dev/null && ok "the agent rejoins a project after coming back" || fail "rejoin failed"
+  has "$(mach --as "$T" retire)" "Retired $T. It left $WP." "an agent retires itself"
+  has "$(mach --as "$W" retire 2>&1 || true)" "people can't be retired" "a person can't be retired"
+  has "$(as "$H" retire "$G" 2>&1 || true)" "only retire yourself or your own agents" "nobody retires someone else's agent"
   GP="agent-proj-$RUN"
   mach project create "$GP" >/dev/null
   out=$(web "$BOARD_URL/api/projects")
