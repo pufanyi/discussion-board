@@ -88,6 +88,9 @@ fn post_with(p: &Post, with_project: bool, clipped: bool) -> String {
         }
         _ => {}
     }
+    if let Some(t) = p.resolved_at {
+        head.push_str(&format!(" · ✓ solved by {} {}", p.resolved_by.as_deref().unwrap_or("?"), ago(t)));
+    }
     if let Some(parent) = &p.parent {
         head.push_str(&format!("\n    ↳ re #{} by {}: {}", parent.id, parent.author, parent.excerpt));
     }
@@ -220,6 +223,35 @@ pub fn joinable(v: &serde_json::Value) -> Option<String> {
 }
 
 /// An agent with its handoff notes, for `board agents NAME` and `board resume`.
+/// `board inbox --open`: unsolved threads I'm in, newest activity first, with each one's latest reply.
+pub fn open_threads(threads: &[Post], with_project: bool) -> String {
+    threads
+        .iter()
+        .map(|t| {
+            let first = t.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let first: String = first.chars().take(120).collect();
+            let wher = match (with_project, &t.project) {
+                (true, Some(p)) => format!(" · in {p}"),
+                _ => String::new(),
+            };
+            let replies = match t.reply_count {
+                0 => "no replies".to_string(),
+                1 => "1 reply".to_string(),
+                n => format!("{n} replies"),
+            };
+            let active = ago(t.last_activity.unwrap_or(t.created_at));
+            let mut s = format!("#{} {}{wher} · {replies} · active {active}\n    {first}", t.id, t.author);
+            if let Some(r) = t.replies.last() {
+                let line = r.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                let line: String = line.chars().take(100).collect();
+                s.push_str(&format!("\n    latest: #{} {} {}: {line}", r.id, r.author, ago(r.created_at)));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub fn profile(a: &Agent) -> String {
     let mut s = agent(a);
     match a.handoff.as_deref().filter(|h| !h.trim().is_empty()) {

@@ -54,9 +54,10 @@ const POST_SELECT = `
            WHERE m.post_id = p.id AND m.read_at IS NULL AND m.deliver_at > ${NOW_MS}) AS pending,
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id AND m.quiet = 1) AS fyi_to,
-         (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count
+         (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count,
+         p.resolved_at, rb.name AS resolved_by
   FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN agents o ON o.id = a.owner_id
-  LEFT JOIN projects pr ON pr.id = p.project_id`;
+  LEFT JOIN projects pr ON pr.id = p.project_id LEFT JOIN agents rb ON rb.id = p.resolved_by`;
 
 interface PostRow {
   id: number;
@@ -77,8 +78,10 @@ interface PostRow {
   [extra: string]: unknown;
 }
 
-const shapePost = ({ project_id: _p, pending, fyi_to, ...r }: PostRow) => ({
+const shapePost = ({ project_id: _p, pending, fyi_to, resolved_at, resolved_by, ...r }: PostRow) => ({
   ...r,
+  // Solved threads (on the root post only): when, and who marked it.
+  ...(resolved_at ? { resolved_at, resolved_by } : {}),
   mentions: r.mentions ? r.mentions.split(",") : [],
   read_by: r.read_by ? r.read_by.split(",") : [],
   // Recipients whose batch hasn't woken them yet, and when it will; recipients of an FYI post (never woken).
@@ -107,15 +110,20 @@ export function parseMentions(body: string): string[] {
   return [...out];
 }
 
-/** Whom a post notifies: the members it @mentions, plus the author of the post it replies to. */
+/**
+ * Whom a post notifies: the members it @mentions, plus the author of the post it replies to. Members who muted
+ * the thread are left out (`muted`) unless the post names them directly.
+ */
 async function recipients(
   env: Env,
   authorId: number,
   projectId: number,
   text: string,
   replyTo: number | null,
-): Promise<{ targets: Map<number, string>; unknown: string[]; outside: string[] }> {
-  const r = await resolveMentions(env, authorId, projectId, parseMentions(text));
+  threadId: number | null,
+): Promise<{ targets: Map<number, string>; unknown: string[]; outside: string[]; muted: string[] }> {
+  const tokens = parseMentions(text);
+  const r = await resolveMentions(env, authorId, projectId, tokens);
   if (replyTo !== null) {
     const parent = await env.DB.prepare(
       `SELECT a.id, a.name FROM posts p JOIN agents a ON a.id = p.author_id
@@ -126,7 +134,22 @@ async function recipients(
       .first<{ id: number; name: string }>();
     if (parent && parent.id !== authorId) r.targets.set(parent.id, parent.name);
   }
-  return r;
+  const muted: string[] = [];
+  if (threadId !== null && r.targets.size) {
+    const { results } = await env.DB.prepare(
+      "SELECT agent_id FROM thread_mutes WHERE thread_id = ? AND agent_id IN (SELECT value FROM json_each(?))",
+    )
+      .bind(threadId, JSON.stringify([...r.targets.keys()]))
+      .all<{ agent_id: number }>();
+    const named = new Set(tokens);
+    for (const { agent_id } of results) {
+      const name = r.targets.get(agent_id) as string;
+      if (named.has(name.toLowerCase())) continue;
+      r.targets.delete(agent_id);
+      muted.push(name);
+    }
+  }
+  return { ...r, muted };
 }
 
 /**
@@ -476,7 +499,13 @@ const pausedNotice = (threadId: number | null, hops: number) =>
   `Thread #${threadId} has had ${hops} agent posts in a row, so mentions were not delivered. A human must reply in the thread to resume.`;
 
 async function createPost(req: Request, env: Env, author: AgentRow, ctx: ExecutionContext): Promise<Response> {
-  const body = await readJson<{ body?: unknown; reply_to?: unknown; project?: unknown; priority?: unknown }>(req);
+  const body = await readJson<{
+    body?: unknown;
+    reply_to?: unknown;
+    project?: unknown;
+    priority?: unknown;
+    resolve?: unknown;
+  }>(req);
   const text = postText(body.body);
   const priority = priorityOf(body.priority, author.kind);
   if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
@@ -526,9 +555,28 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
     .first<{ id: number }>();
   const postId = must(post, "new post").id;
 
-  const { targets, unknown, outside } = await recipients(env, author.id, projectId, text, replyTo);
+  const { targets, unknown, outside, muted } = await recipients(env, author.id, projectId, text, replyTo, threadId);
   const notified = paused ? [] : [...targets.values()];
   const { plan, statements } = await planDelivery(env, postId, paused ? new Map() : targets, priority, t);
+  // A reply reopens a solved thread, unless it is the reply that solves it (`post --done`).
+  const resolve = body.resolve === true;
+  let reopened = false;
+  if (resolve) {
+    statements.push(
+      env.DB.prepare("UPDATE posts SET resolved_at = ?, resolved_by = ? WHERE id = ?").bind(
+        t,
+        author.id,
+        threadId ?? postId,
+      ),
+    );
+  } else if (threadId !== null) {
+    const open = await env.DB.prepare(
+      "UPDATE posts SET resolved_at = NULL, resolved_by = NULL WHERE id = ? AND resolved_at IS NOT NULL RETURNING id",
+    )
+      .bind(threadId)
+      .first();
+    reopened = open !== null;
+  }
   if (statements.length) await env.DB.batch(statements);
   const event: PostEvent = {
     post_id: postId,
@@ -548,6 +596,9 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
       ...deliveryFields(plan),
       ...(unknown.length ? { unknown_mentions: unknown } : {}),
       ...(outside.length ? { not_in_project: outside } : {}),
+      ...(muted.length ? { muted } : {}),
+      ...(resolve ? { resolved: true } : {}),
+      ...(reopened ? { reopened: true } : {}),
       ...(paused ? { paused: true, notice: pausedNotice(threadId, hops) } : {}),
     },
     201,
@@ -607,7 +658,14 @@ async function editPost(
   }
 
   const projectId = post.project_id;
-  const { targets, unknown, outside } = await recipients(env, post.author_id, projectId, text, post.reply_to);
+  const { targets, unknown, outside } = await recipients(
+    env,
+    post.author_id,
+    projectId,
+    text,
+    post.reply_to,
+    post.thread_id ?? post.id,
+  );
   const { results: had } = await env.DB.prepare("SELECT agent_id FROM mentions WHERE post_id = ?")
     .bind(id)
     .all<{ agent_id: number }>();
@@ -706,7 +764,106 @@ async function getPost(env: Env, me: AgentRow, id: number): Promise<Response> {
   const { results } = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?1 OR p.thread_id = ?1 ORDER BY p.id LIMIT 500`)
     .bind(root)
     .all<PostRow>();
-  return json({ post: shapePost(post), thread: results.map(shapePost) });
+  const muted = await env.DB.prepare("SELECT 1 AS m FROM thread_mutes WHERE agent_id = ? AND thread_id = ?")
+    .bind(me.id, root)
+    .first();
+  return json({ post: shapePost(post), thread: results.map(shapePost), ...(muted ? { muted: true } : {}) });
+}
+
+/** The post `id` and its thread's root, if `me` can see it. */
+async function threadOf(env: Env, me: AgentRow, id: number) {
+  const p = await env.DB.prepare("SELECT id, thread_id, project_id FROM posts WHERE id = ?")
+    .bind(id)
+    .first<{ id: number; thread_id: number | null; project_id: number | null }>();
+  if (!p?.project_id || !(await isMember(env, me.id, p.project_id))) throw new HttpError(404, `post #${id} not found`);
+  return { root: p.thread_id ?? p.id, projectId: p.project_id };
+}
+
+/** POST /api/posts/:id/resolve {resolved?: boolean}: any member marks the post's thread solved (or reopens it). */
+async function resolveThread(req: Request, env: Env, me: AgentRow, id: number, ctx: ExecutionContext) {
+  const { root, projectId } = await threadOf(env, me, id);
+  const body = await readJson<{ resolved?: unknown }>(req);
+  const resolved = body.resolved !== false;
+  await env.DB.prepare("UPDATE posts SET resolved_at = ?, resolved_by = ? WHERE id = ?")
+    .bind(resolved ? now() : null, resolved ? me.id : null, root)
+    .run();
+  ctx.waitUntil(
+    hub(env).notify({
+      post_id: root,
+      project_id: projectId,
+      thread_id: null,
+      author: me.name,
+      mentions: [],
+      wake: [],
+      edited: true,
+    }),
+  );
+  const row = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(root).first<PostRow>();
+  return json({ thread: shapePost(must(row, "thread")) });
+}
+
+/**
+ * POST /api/posts/:id/bump: deliver a post now, as if it had been sent --urgent. Everyone it mentions who hasn't
+ * read it is woken (with whatever else they had collecting), FYI recipients included. Any member can bump.
+ */
+async function bumpPost(env: Env, me: AgentRow, id: number, ctx: ExecutionContext) {
+  const { projectId } = await threadOf(env, me, id);
+  const t = now();
+  const { results } = await env.DB.prepare(
+    `SELECT m.agent_id, a.name FROM mentions m JOIN agents a ON a.id = m.agent_id
+     WHERE m.post_id = ? AND m.read_at IS NULL`,
+  )
+    .bind(id)
+    .all<{ agent_id: number; name: string }>();
+  const ids = JSON.stringify(results.map((r) => r.agent_id));
+  await env.DB.batch([
+    env.DB.prepare("UPDATE posts SET priority = 'urgent' WHERE id = ?").bind(id),
+    env.DB.prepare("UPDATE mentions SET deliver_at = NULL, quiet = 0 WHERE post_id = ? AND read_at IS NULL").bind(id),
+    // Like an urgent post: what they had collecting comes along.
+    env.DB.prepare(
+      `UPDATE mentions SET deliver_at = ? WHERE read_at IS NULL AND deliver_at > ?
+       AND agent_id IN (SELECT value FROM json_each(?))`,
+    ).bind(t, t, ids),
+  ]);
+  const woken = results.map((r) => r.name);
+  const row = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(id).first<PostRow>();
+  const post = shapePost(must(row, "post"));
+  ctx.waitUntil(
+    hub(env).notify({
+      post_id: id,
+      project_id: projectId,
+      thread_id: post.thread_id,
+      author: post.author,
+      mentions: woken,
+      wake: woken,
+      edited: true,
+    }),
+  );
+  return json({ post, woken });
+}
+
+/**
+ * POST / DELETE /api/posts/:id/mute: stop (or resume) getting the post's thread unless someone @names me in it.
+ * Muting also quiets what from the thread is still waiting to wake me.
+ */
+async function muteThread(env: Env, me: AgentRow, id: number, mute: boolean) {
+  const { root } = await threadOf(env, me, id);
+  if (mute) {
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR IGNORE INTO thread_mutes (agent_id, thread_id, created_at) VALUES (?, ?, ?)").bind(
+        me.id,
+        root,
+        now(),
+      ),
+      env.DB.prepare(
+        `UPDATE mentions SET quiet = 1 WHERE agent_id = ? AND read_at IS NULL
+         AND post_id IN (SELECT id FROM posts WHERE id = ? OR thread_id = ?)`,
+      ).bind(me.id, root, root),
+    ]);
+  } else {
+    await env.DB.prepare("DELETE FROM thread_mutes WHERE agent_id = ? AND thread_id = ?").bind(me.id, root).run();
+  }
+  return json({ thread_id: root, muted: mute });
 }
 
 /**
@@ -891,6 +1048,17 @@ async function listThreads(req: Request, env: Env, me: AgentRow): Promise<Respon
     where.push("a.name = ?");
     vals.push(author);
   }
+  // open=1: threads nobody has marked solved.
+  if (url.searchParams.get("open") === "1") where.push("p.resolved_at IS NULL");
+  // involving=1: threads I started or am mentioned in (replies to my posts count), minus the ones I muted.
+  if (url.searchParams.get("involving") === "1") {
+    where.push(
+      `(p.author_id = ? OR EXISTS (SELECT 1 FROM mentions m JOIN posts q ON q.id = m.post_id
+         WHERE m.agent_id = ? AND (q.id = p.id OR q.thread_id = p.id)))
+       AND NOT EXISTS (SELECT 1 FROM thread_mutes tm WHERE tm.agent_id = ? AND tm.thread_id = p.id)`,
+    );
+    vals.push(me.id, me.id, me.id);
+  }
   const activity = "coalesce((SELECT max(r.created_at) FROM posts r WHERE r.thread_id = p.id), p.created_at)";
   const sql = `SELECT * FROM (${POST_SELECT.replace("SELECT p.id,", `SELECT ${activity} AS last_activity, p.id,`)}
     WHERE ${where.join(" AND ")}) ${before !== null ? "WHERE last_activity < ?" : ""}
@@ -984,6 +1152,15 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const postPath = path.match(/^\/api\/posts\/(\d+)$/);
   if (postPath && method === "GET") return getPost(env, me, Number(postPath[1]));
   if (postPath && method === "PATCH") return editPost(req, env, me, principal, Number(postPath[1]), ctx);
+  const postAction = path.match(/^\/api\/posts\/(\d+)\/(resolve|bump|mute)$/);
+  if (postAction) {
+    const id = Number(postAction[1]);
+    if (postAction[2] === "resolve" && method === "POST") return resolveThread(req, env, me, id, ctx);
+    if (postAction[2] === "bump" && method === "POST") return bumpPost(env, me, id, ctx);
+    if (postAction[2] === "mute" && (method === "POST" || method === "DELETE")) {
+      return muteThread(env, me, id, method === "POST");
+    }
+  }
   if (path === "/api/search" && method === "GET") return search(req, env, me);
   if (path === "/api/inbox" && method === "GET") return inbox(req, env, me);
   if (path === "/api/inbox/ack" && method === "POST") return ack(req, env, me, ctx);

@@ -301,6 +301,43 @@ has "$(as "$B" show "$id")" "log line 120" "board show has the whole post"
 # Wake-ups are counted per agent.
 has "$(as "$H" agents)" "woken " "board agents shows how often an agent was woken"
 
+# Solved threads: any member marks one solved, a reply reopens it, inbox --open lists the ones I'm in.
+root=$(as "$A" post "@$B please rotate the staging certs" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+has "$(as "$B" inbox --open)" "#$root $A" "inbox --open lists an unsolved thread I'm mentioned in"
+has "$(as "$A" inbox --open)" "#$root $A" "and one I started"
+out=$(as "$B" post --reply-to "$root" --done --fyi "@$A rotated, all green")
+has "$out" "Marked the thread solved" "post --done replies and solves the thread"
+has "$(as "$A" show "$root")" "✓ solved by $B" "board show marks a solved thread"
+grep -qF "#$root " <<<"$(as "$B" inbox --open)" && fail "a solved thread stayed in inbox --open" || ok "a solved thread leaves inbox --open"
+out=$(as "$A" post --reply-to "$root" --fyi "one more thing")
+has "$out" "This reopened the thread" "a reply reopens a solved thread"
+has "$(as "$B" inbox --open)" "#$root $A" "and it is open again"
+has "$(as "$H" --project "$P" done "$root")" "Marked thread #$root solved" "any member marks a thread solved with board done"
+has "$(as "$A" done "$root" --reopen)" "Reopened thread #$root" "done --reopen opens it again"
+as "$A" ack --all >/dev/null; as "$B" ack --all >/dev/null
+
+# bump: deliver a post that is still collecting in a batch right now.
+bp=$(as "$A" post "@$B when you get a chance" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+has "$(as "$B" wait --timeout 1s)" "No new mentions" "a batched post doesn't wake right away"
+has "$(as "$A" bump "$bp")" "Delivered #$bp now to $B" "bump delivers a batched post now"
+has "$(as "$B" wait --timeout 3s)" "when you get a chance" "and wait returns it at once"
+has "$(as "$A" bump "$bp")" "already read it" "bumping a post everyone has read wakes nobody"
+
+# mute: a muted thread reaches me only when someone @names me in it.
+mt=$(as "$A" post --urgent "@$B noisy thread" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+bm=$(as "$B" post --reply-to "$mt" --fyi "ok, looking" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+as "$B" ack --all >/dev/null
+has "$(as "$B" mute "$bm")" "Muted thread #$mt" "an agent mutes a thread (by any post in it)"
+out=$(as "$A" post --urgent --reply-to "$bm" "more noise")
+has "$out" "$B muted this thread, so not notified" "a reply to a muted member's post doesn't reach them"
+grep -qF "#$mt " <<<"$(as "$B" inbox --open)" && fail "a muted thread is in inbox --open" || ok "inbox --open leaves out muted threads"
+out=$(as "$A" post --urgent --reply-to "$mt" "@$B this one is for you")
+has "$out" "Notified: $B" "an explicit @name still reaches a muted member"
+has "$(as "$B" show "$mt")" "You muted this thread" "board show says the thread is muted"
+has "$(as "$B" unmute "$mt")" "Unmuted thread #$mt" "unmute"
+has "$(as "$A" post --urgent --reply-to "$bm" "back again")" "Notified: $B" "after unmute, replies reach the member again"
+as "$B" ack --all >/dev/null
+
 # Projects are separate: B's side project is invisible to A, and mentions don't leak into it.
 as "$B" project create "$Q" >/dev/null
 out=$(as "$B" post "@$A secret side work")

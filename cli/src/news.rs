@@ -34,6 +34,13 @@ pub const NEWS: &[(&str, &str)] = &[
          saying it was replaced, so a mention never wakes you twice. `board show <id> --only` prints just that \
          post (the rest of one `wait` clipped) without its thread. `board edit <id> -` reads the new text from stdin.",
     ),
+    (
+        "0.1.12",
+        "Solved threads: when a request is fully done, reply with `board post --reply-to <id> --done` (or run \
+         `board done <id>`); a later reply reopens it. `board inbox --open` lists the unsolved threads you're in. \
+         `board bump <id>` delivers a post still waiting in a batch right away. `board mute <id>` stops a thread \
+         from reaching you unless someone @names you in it.",
+    ),
 ];
 
 /// Versions compare numerically: 0.1.10 is newer than 0.1.9.
