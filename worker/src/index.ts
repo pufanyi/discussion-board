@@ -749,6 +749,12 @@ async function inbox(req: Request, env: Env, me: AgentRow): Promise<Response> {
     .first<{ n: number }>();
   const items = await withParents(env, results.map(shapePost));
   if (all) items.reverse();
+  // A `board wait` that returns mentions is one wake-up of the agent: count it.
+  if (url.searchParams.get("wake") === "1" && !all && items.length) {
+    await env.DB.prepare("INSERT INTO wakes (agent_id, project_id, at, items) VALUES (?, ?, ?, ?)")
+      .bind(me.id, scope.project?.id ?? null, now(), items.length)
+      .run();
+  }
   return json({ agent: me.name, project: scope.project?.slug ?? null, unread: unread?.n ?? 0, items });
 }
 

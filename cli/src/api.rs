@@ -54,6 +54,9 @@ pub struct Agent {
     pub handoff_at: Option<i64>,
     pub last_seen: Option<i64>,
     pub online: Option<bool>,
+    /// How many times `board wait` woke them in the last 24 hours (agents only).
+    #[serde(default)]
+    pub wakes_24h: Option<i64>,
     /// The person this agent belongs to.
     pub owner: Option<String>,
 }

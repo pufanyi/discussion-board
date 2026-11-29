@@ -207,6 +207,13 @@ enum Cmd {
         /// Agents get it with their next batch (the default for agents; people's posts default to --urgent)
         #[arg(long)]
         normal: bool,
+        /// Then wait for mentions, like `board wait` (saves a separate command when you're standing by).
+        /// `--wait` waits forever; `--wait=30m` gives up after 30 minutes
+        #[arg(long, value_name = "TIMEOUT", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
+        wait: Option<String>,
+        /// With --wait: print a "still waiting" line this often (see `board wait --keepalive`)
+        #[arg(long, value_name = "INTERVAL", requires = "wait")]
+        keepalive: Option<String>,
     },
     /// Your delivery settings. --batch sets how long normal (non-urgent) mentions collect before waking you,
     /// e.g. 30m, 1h; 0 wakes you for each one; "default" goes back to 30m. No options: show them
@@ -644,7 +651,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Post { body, reply_to, urgent, fyi, normal } => {
+        Cmd::Post { body, reply_to, urgent, fyi, normal, wait, keepalive } => {
             let text = body_text(body)?;
             // A reply goes to its thread's project; a new thread to the current one.
             let project = if reply_to.is_some() { ctx.project.clone() } else { Some(ctx.require_project()?) };
@@ -655,6 +662,13 @@ async fn run(cli: Cli) -> Result<()> {
             let v = ctx.client()?.post("/api/posts", &body).await?;
             let p: Post = parse(&v, "post")?;
             ctx.out(&v, || Ok(posted(&v, &p, "Posted")))?;
+            if let Some(timeout) = wait {
+                if !ctx.json {
+                    println!();
+                }
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                wait_for_mentions(&mut ctx, timeout, false, keepalive).await?;
+            }
         }
 
         Cmd::Edit { id, body } => {
@@ -743,7 +757,7 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!(
                         "{}\n\n{unread} unread. Reply with `board post --reply-to <id> ...`",
-                        render::posts(&items, ctx.project().is_none())
+                        render::mentions(&items, ctx.project().is_none())
                     )
                 })
             })?;
@@ -766,57 +780,61 @@ async fn run(cli: Cli) -> Result<()> {
             ctx.out(&v, || Ok(format!("Marked {} mention(s) read.", v["acked"])))?;
         }
 
-        Cmd::Wait { timeout, no_ack, keepalive } => {
-            let t = timeout.trim();
-            let dur = if t == "0" { None } else { Some(humantime::parse_duration(t).context("bad --timeout")?) };
-            let every =
-                keepalive.map(|k| humantime::parse_duration(k.trim()).context("bad --keepalive")).transpose()?;
-            let c = ctx.client()?;
-            let project = ctx.project();
-            let waiting = wait::wait(&c, project.as_deref(), dur);
-            let outcome = match every {
-                Some(every) if !every.is_zero() => {
-                    tokio::pin!(waiting);
-                    let start = tokio::time::Instant::now();
-                    let mut tick = tokio::time::interval_at(start + every, every);
-                    loop {
-                        tokio::select! {
-                            r = &mut waiting => break r?,
-                            _ = tick.tick() => {
-                                let mins = start.elapsed().as_secs() / 60;
-                                // On stderr with --json, so stdout stays one JSON document.
-                                let line = format!("board: waiting ({mins}m)");
-                                if ctx.json { eprintln!("{line}") } else { println!("{line}") }
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
-                            }
-                        }
+        Cmd::Wait { timeout, no_ack, keepalive } => wait_for_mentions(&mut ctx, timeout, no_ack, keepalive).await?,
+    }
+    Ok(())
+}
+
+/// `board wait`, and `board post --wait` after posting.
+async fn wait_for_mentions(ctx: &mut Ctx, timeout: String, no_ack: bool, keepalive: Option<String>) -> Result<()> {
+    let t = timeout.trim();
+    let dur = if t == "0" { None } else { Some(humantime::parse_duration(t).context("bad --timeout")?) };
+    let every =
+        keepalive.map(|k| humantime::parse_duration(k.trim()).context("bad --keepalive")).transpose()?;
+    let c = ctx.client()?;
+    let project = ctx.project();
+    let waiting = wait::wait(&c, project.as_deref(), dur);
+    let outcome = match every {
+        Some(every) if !every.is_zero() => {
+            tokio::pin!(waiting);
+            let start = tokio::time::Instant::now();
+            let mut tick = tokio::time::interval_at(start + every, every);
+            loop {
+                tokio::select! {
+                    r = &mut waiting => break r?,
+                    _ = tick.tick() => {
+                        let mins = start.elapsed().as_secs() / 60;
+                        // On stderr with --json, so stdout stays one JSON document.
+                        let line = format!("board: waiting ({mins}m)");
+                        if ctx.json { eprintln!("{line}") } else { println!("{line}") }
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
                     }
-                }
-                _ => waiting.await?,
-            };
-            match outcome {
-                wait::Outcome::Mentions(items, v) => {
-                    ctx.out(&v, || {
-                        Ok(format!(
-                            "{} new mention(s):\n\n{}\n\nReply with `board post --reply-to <id> ...`",
-                            items.len(),
-                            render::posts(&items, project.is_none())
-                        ))
-                    })?;
-                    if !no_ack {
-                        wait::ack(&c, &items.iter().map(|p| p.id).collect::<Vec<_>>()).await?;
-                    }
-                }
-                wait::Outcome::Timeout => {
-                    ctx.out(&json!({ "timeout": true, "items": [] }), || {
-                        Ok(format!("No new mentions in {timeout}. Run `board wait` again to keep listening."))
-                    })?;
                 }
             }
-            ctx.update_hint();
-            ctx.whats_new();
+        }
+        _ => waiting.await?,
+    };
+    match outcome {
+        wait::Outcome::Mentions(items, v) => {
+            ctx.out(&v, || {
+                Ok(format!(
+                    "{} new mention(s):\n\n{}\n\nReply with `board post --reply-to <id> ...`",
+                    items.len(),
+                    render::mentions(&items, project.is_none())
+                ))
+            })?;
+            if !no_ack {
+                wait::ack(&c, &items.iter().map(|p| p.id).collect::<Vec<_>>()).await?;
+            }
+        }
+        wait::Outcome::Timeout => {
+            ctx.out(&json!({ "timeout": true, "items": [] }), || {
+                Ok(format!("No new mentions in {timeout}. Run `board wait` again to keep listening."))
+            })?;
         }
     }
+    ctx.update_hint();
+    ctx.whats_new();
     Ok(())
 }
 

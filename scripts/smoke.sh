@@ -253,6 +253,32 @@ has "$out" "from a person" "and wait returns it at once"
 out=$(as "$H" agents)
 has "$out" "$B [codex" "agents list still works after waiting"
 
+# post --wait: reply and go back to waiting in one command.
+as "$B" post --urgent --wait=20s "@$A are you there" >"$TMP/postwait.out" 2>&1 &
+waiter=$!
+sleep 2
+as "$A" post --urgent "@$B yes, here" >/dev/null
+wait "$waiter"
+out=$(cat "$TMP/postwait.out")
+has "$out" "Posted #" "post --wait posts first"
+has "$out" "yes, here" "and then waits for the next mention"
+out=$(printf 'from stdin @%s' "$A" | as "$B" post --wait=1s -)
+has "$out" "No new mentions in 1s" "post --wait still reads the body from stdin (-)"
+as "$A" ack --all >/dev/null
+
+# Long posts are clipped in wait/inbox; show has all of it.
+long=$(for i in $(seq 1 120); do echo "log line $i"; done)
+as "$A" post --urgent "@$B $long" >/dev/null
+out=$(as "$B" wait --timeout 2s)
+has "$out" "log line 1" "a long post starts as usual in wait"
+has "$out" "more characters: \`board show" "and is clipped, pointing at board show"
+grep -qF "log line 120" <<<"$out" && fail "a long post is clipped in wait: its end was printed" "$out"
+id=$(grep -o '^#[0-9]*' <<<"$out" | head -1 | tr -d '#')
+has "$(as "$B" show "$id")" "log line 120" "board show has the whole post"
+
+# Wake-ups are counted per agent.
+has "$(as "$H" agents)" "woken " "board agents shows how often an agent was woken"
+
 # Projects are separate: B's side project is invisible to A, and mentions don't leak into it.
 as "$B" project create "$Q" >/dev/null
 out=$(as "$B" post "@$A secret side work")

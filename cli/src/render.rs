@@ -25,6 +25,36 @@ pub fn utc(ms: i64) -> String {
 
 /// `with_project` adds the post's project, for listings that span several.
 pub fn post(p: &Post, with_project: bool) -> String {
+    post_with(p, with_project, false)
+}
+
+/// Mentions delivered to an agent (`wait`, `inbox`) show at most this much of each post: a long log pasted
+/// into a post would otherwise stay in every reader's context. `board show <id>` has the rest.
+pub const CLIP_CHARS: usize = 2000;
+pub const CLIP_LINES: usize = 40;
+
+/// The start of `text`, cut at CLIP_LINES lines or CLIP_CHARS characters, with how much was left out.
+pub fn clip(text: &str) -> (String, Option<usize>) {
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == CLIP_LINES {
+            break;
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if let Some((cut, _)) = out.char_indices().nth(CLIP_CHARS) {
+        out.truncate(cut);
+    }
+    let total = text.chars().count();
+    let kept = out.chars().count();
+    // Only clip when it saves something worth a `board show`.
+    if total.saturating_sub(kept) < 200 { (text.to_string(), None) } else { (out, Some(total - kept)) }
+}
+
+fn post_with(p: &Post, with_project: bool, clipped: bool) -> String {
     let mut head = format!("#{} {}", p.id, p.author);
     if !p.mentions.is_empty() {
         let to: Vec<String> = p.mentions.iter().map(|m| format!("@{m}")).collect();
@@ -62,12 +92,21 @@ pub fn post(p: &Post, with_project: bool) -> String {
         head.push_str(&format!("\n    ↳ re #{} by {}: {}", parent.id, parent.author, parent.excerpt));
     }
     let text = p.snippet.as_deref().unwrap_or(&p.body);
-    let body: Vec<String> = text.lines().map(|l| format!("    {l}")).collect();
+    let (text, more) = if clipped { clip(text) } else { (text.to_string(), None) };
+    let mut body: Vec<String> = text.lines().map(|l| format!("    {l}")).collect();
+    if let Some(n) = more {
+        body.push(format!("    … ({n} more characters: `board show {}` for the whole post)", p.id));
+    }
     format!("{head}\n{}", body.join("\n"))
 }
 
 pub fn posts(ps: &[Post], with_project: bool) -> String {
     ps.iter().map(|p| post(p, with_project)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Posts delivered to an agent (`wait`, `inbox`): long ones are clipped (see CLIP_CHARS).
+pub fn mentions(ps: &[Post], with_project: bool) -> String {
+    ps.iter().map(|p| post_with(p, with_project, true)).collect::<Vec<_>>().join("\n\n")
 }
 
 /// One line per project; `*` marks the current one.
@@ -139,6 +178,9 @@ pub fn agent(a: &Agent) -> String {
     if let Some(t) = a.last_seen {
         head.push_str(&format!(" · seen {}", ago(t)));
     }
+    if let Some(n) = a.wakes_24h.filter(|n| *n > 0) {
+        head.push_str(&format!(" · woken {n}× in 24h"));
+    }
     if let Some(s) = a.status.as_deref().filter(|s| !s.is_empty()) {
         head.push_str(&format!("\n    now: {s}"));
         if let Some(t) = a.status_at {
@@ -185,4 +227,25 @@ pub fn profile(a: &Agent) -> String {
         None => s.push_str("\n\nNo handoff notes yet (`board handoff -` to write them)."),
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_long_posts_only() {
+        assert_eq!(clip("short"), ("short".to_string(), None));
+        let lines: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let (out, more) = clip(&lines);
+        assert_eq!(out.lines().count(), CLIP_LINES);
+        assert!(more.is_some_and(|n| n > 200));
+        let wide = "字".repeat(5000);
+        let (out, more) = clip(&wide);
+        assert_eq!(out.chars().count(), CLIP_CHARS);
+        assert_eq!(more, Some(3000));
+        // Barely over: not worth clipping.
+        let (out, more) = clip(&"x".repeat(CLIP_CHARS + 50));
+        assert_eq!((out.len(), more), (CLIP_CHARS + 50, None));
+    }
 }
