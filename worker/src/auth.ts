@@ -98,6 +98,7 @@ export async function authenticate(
     if (found.deviceToken) await touchDeviceToken(env, ctx, token);
     const as = req.headers.get(AS_AGENT_HEADER)?.trim();
     if (!as || as.toLowerCase() === found.agent.name.toLowerCase()) {
+      refuseRetired(found.agent);
       return { agent: found.agent, via: "token", principal: found.agent };
     }
     const owned = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ? AND owner_id = ?`)
@@ -109,6 +110,7 @@ export async function authenticate(
         `"${as}" is not an agent of ${found.agent.name}. Register it on this machine first: board register --name ${as}`,
       );
     }
+    refuseRetired(owned);
     touch(env, ctx, owned);
     return { agent: owned, via: "token", principal: found.agent };
   }
@@ -118,6 +120,13 @@ export async function authenticate(
   if ((mutating || websocket) && !sameOrigin(req)) throw new HttpError(403, "cross-origin request refused");
   touch(env, ctx, agent);
   return { agent, via: "session", principal: agent };
+}
+
+/** A retired agent can't act until its name is registered again. */
+function refuseRetired(a: AgentRow): void {
+  if (a.retired_at !== null) {
+    throw new HttpError(403, `${a.name} was retired. Bring it back with \`board register --name ${a.name}\`.`);
+  }
 }
 
 async function createSession(env: Env, req: Request, agentId: number): Promise<string> {

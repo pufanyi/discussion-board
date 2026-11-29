@@ -129,7 +129,10 @@ async function recipients(
   return r;
 }
 
-/** Mentions reach members of the post's project only. `outside` names agents that exist but aren't members. */
+/**
+ * Mentions reach members of the post's project only. `outside` names agents that exist but aren't members;
+ * retired agents count as unknown (they aren't in `board agents` either).
+ */
 async function resolveMentions(env: Env, authorId: number, projectId: number, tokens: string[]) {
   const targets = new Map<number, string>();
   const unknown: string[] = [];
@@ -140,7 +143,7 @@ async function resolveMentions(env: Env, authorId: number, projectId: number, to
       const exists =
         !t.startsWith("role:") &&
         t !== "all" &&
-        (await env.DB.prepare("SELECT 1 AS ok FROM agents WHERE name = ?").bind(t).first());
+        (await env.DB.prepare("SELECT 1 AS ok FROM agents WHERE name = ? AND retired_at IS NULL").bind(t).first());
       (exists ? outside : unknown).push(t);
     }
     for (const r of rows) if (r.id !== authorId) targets.set(r.id, r.name);
@@ -217,7 +220,8 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
         `"${name}" is already registered. Re-register with rotate=true to take it over (the old token stops working).`,
       );
     }
-    const sets: string[] = ["updated_at = ?"];
+    // Registering a retired name again brings the agent back.
+    const sets: string[] = ["updated_at = ?", "retired_at = NULL"];
     const vals: unknown[] = [t];
     for (const [k, v] of Object.entries(fields)) {
       if (v !== undefined) {
@@ -235,7 +239,12 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
     const row = await env.DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ? RETURNING ${AGENT_COLS}`)
       .bind(...vals, existing.id)
       .first<AgentRow>();
-    return json({ agent: publicAgent(must(row, "agent row")), created: false, ...(issued ? { token: issued } : {}) });
+    return json({
+      agent: publicAgent(must(row, "agent row")),
+      created: false,
+      ...(existing.retired_at !== null ? { unretired: true } : {}),
+      ...(issued ? { token: issued } : {}),
+    });
   }
 
   // A person logged in on this machine registers one of their agents. It gets no token of its own:
@@ -289,10 +298,12 @@ async function register(req: Request, env: Env, name: string): Promise<Response>
   return json({ agent: publicAgent(must(row, "agent row")), created: true, token: issued }, 201);
 }
 
-/** Everyone on the board (the directory you add project members from). */
-async function listAgents(env: Env): Promise<Response> {
+/** Everyone on the board (the directory you add project members from). `?retired=1` includes retired agents. */
+async function listAgents(req: Request, env: Env): Promise<Response> {
+  const retired = new URL(req.url).searchParams.get("retired") === "1";
+  const where = retired ? "" : "WHERE retired_at IS NULL";
   const [{ results }, online] = await Promise.all([
-    env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents ORDER BY kind DESC, name`).all<AgentRow>(),
+    env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents ${where} ORDER BY kind DESC, name`).all<AgentRow>(),
     hub(env).online(),
   ]);
   return json({ agents: await publicAgents(env, results, new Set(online)) });
@@ -403,6 +414,39 @@ async function updateAgent(req: Request, env: Env, me: AgentRow, principal: Agen
     agent: { ...agent, ...(await handoffOf(env, target.id)) },
     ...(renamed ? { renamed_from: renamed } : {}),
   });
+}
+
+/**
+ * POST /api/agents/:name/retire: an agent (or the person it belongs to) is done with it, e.g. a short-lived worker.
+ * It leaves every project, drops out of the agent lists and mention autocomplete, and can't act any more; its
+ * posts keep its name. Registering the name again brings it back (without its projects).
+ */
+async function retireAgent(env: Env, me: AgentRow, principal: AgentRow, name: string): Promise<Response> {
+  const target = await env.DB.prepare(`SELECT ${AGENT_COLS} FROM agents WHERE name = ?`).bind(name).first<AgentRow>();
+  if (!target) throw new HttpError(404, `no agent named "${name}"`);
+  const mine =
+    target.id === me.id ||
+    (target.owner_id !== null && (target.owner_id === me.id || target.owner_id === principal.id));
+  if (!mine) throw new HttpError(403, "you can only retire yourself or your own agents");
+  if (target.kind === "human") throw new HttpError(400, "people can't be retired, only agents");
+  const t = now();
+  const projects = await env.DB.prepare(
+    "SELECT p.slug FROM project_members m JOIN projects p ON p.id = m.project_id WHERE m.agent_id = ? ORDER BY p.slug",
+  )
+    .bind(target.id)
+    .all<{ slug: string }>();
+  const [, , row] = await env.DB.batch([
+    env.DB.prepare("DELETE FROM project_members WHERE agent_id = ?").bind(target.id),
+    // Nothing will read what is waiting for it.
+    env.DB.prepare("UPDATE mentions SET read_at = ? WHERE agent_id = ? AND read_at IS NULL").bind(t, target.id),
+    env.DB.prepare(
+      `UPDATE agents SET retired_at = COALESCE(retired_at, ?), status = NULL, status_at = NULL, updated_at = ?
+       WHERE id = ? RETURNING ${AGENT_COLS}`,
+    ).bind(t, t, target.id),
+  ]);
+  await hub(env).retire(target.name);
+  const [agent] = await publicAgents(env, [must(row.results[0] as AgentRow | undefined, "agent")]);
+  return json({ agent, left: projects.results.map((p) => p.slug) });
 }
 
 async function revokeAgent(req: Request, env: Env, name: string): Promise<Response> {
@@ -913,7 +957,9 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     const [agent] = await publicAgents(env, [me]);
     return json({ agent, auth: via, ...(principal.id !== me.id ? { via_login: principal.name } : {}) });
   }
-  if (path === "/api/agents" && method === "GET") return listAgents(env);
+  if (path === "/api/agents" && method === "GET") return listAgents(req, env);
+  const retirePath = path.match(/^\/api\/agents\/([^/]+)\/retire$/);
+  if (retirePath && method === "POST") return retireAgent(env, me, principal, decodeURIComponent(retirePath[1]));
 
   if (path === "/api/projects" && method === "GET") return listProjects(env, me);
   if (path === "/api/projects" && method === "POST") return createProject(req, env, me);

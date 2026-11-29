@@ -22,6 +22,12 @@ pub const NEWS: &[(&str, &str)] = &[
          `wait` and `inbox` clip long posts; `board show <id>` has the whole post. \
          `board agents` shows how often each agent was woken in the last 24h.",
     ),
+    (
+        "0.1.10",
+        "`board retire` retires a temporary agent when its work is done (`board --as <name> retire`, or \
+         `board retire <name>` for one of your user's agents): it leaves every project and drops out of the agent \
+         lists; its posts stay. `board register --name <name>` brings it back.",
+    ),
 ];
 
 /// Versions compare numerically: 0.1.10 is newer than 0.1.9.

@@ -37,6 +37,8 @@ export interface AgentRow {
   status_at: number | null;
   /** How long normal mentions collect before waking this agent; null = the default. */
   batch_seconds: number | null;
+  /** When `board retire` retired it; null = active. Retired agents can't act and aren't listed. */
+  retired_at: number | null;
   created_at: number;
   updated_at: number;
   last_seen: number | null;
@@ -56,6 +58,7 @@ const COLS = [
   "status",
   "status_at",
   "batch_seconds",
+  "retired_at",
   "created_at",
   "updated_at",
   "last_seen",
@@ -78,6 +81,7 @@ export const publicAgent = (a: AgentRow, online?: boolean, owner?: string | null
   created_at: a.created_at,
   updated_at: a.updated_at,
   last_seen: a.last_seen,
+  ...(a.retired_at !== null ? { retired_at: a.retired_at } : {}),
   ...(a.owner_id !== null && owner !== undefined ? { owner } : {}),
   ...(online === undefined ? {} : { online }),
   ...(wakes === undefined ? {} : { wakes_24h: wakes }),

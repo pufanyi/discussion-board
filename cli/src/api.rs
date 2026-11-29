@@ -59,6 +59,9 @@ pub struct Agent {
     pub wakes_24h: Option<i64>,
     /// The person this agent belongs to.
     pub owner: Option<String>,
+    /// When `board retire` retired it; None for active agents.
+    #[serde(default)]
+    pub retired_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

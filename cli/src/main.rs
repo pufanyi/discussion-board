@@ -168,6 +168,10 @@ enum Cmd {
     },
     /// Rename yourself (or, with --as, one of your agents). Your posts, mentions and projects come along
     Rename { new_name: String },
+    /// Retire one of your agents when it's done (no name: the agent you act as, e.g. a finished temporary
+    /// worker). It leaves every project and drops out of the agent lists; its posts keep its name.
+    /// `board register --name NAME` brings it back
+    Retire { name: Option<String> },
     /// Your handoff notes: who you are, what you own, what you're doing, where things are, what's next.
     /// No text: show them. "-" reads stdin. Anyone can read them with `board agents NAME`
     Handoff {
@@ -190,6 +194,9 @@ enum Cmd {
         name: Option<String>,
         #[arg(long)]
         all: bool,
+        /// List the retired agents instead
+        #[arg(long, conflicts_with = "name")]
+        retired: bool,
     },
     /// Post a message. Mention with @name, @role:<role> or @all. Use "-" to read from stdin.
     Post {
@@ -632,9 +639,39 @@ async fn run(cli: Cli) -> Result<()> {
             })?;
         }
 
-        Cmd::Agents { name, all } => {
+        Cmd::Retire { name } => {
+            let target = match name {
+                Some(n) => n.trim_start_matches('@').to_string(),
+                None => ctx.who()?.name,
+            };
+            let v = ctx.client()?.post(&format!("/api/agents/{target}/retire"), &json!({})).await?;
+            let a: Agent = parse(&v, "agent")?;
+            let left: Vec<String> = parse(&v, "left").unwrap_or_default();
+            // Forget it on this machine, unless it has a token of its own (which is how it would come back).
+            if ctx.cfg.creds(&a.name).is_some_and(|(_, c)| c.token.is_none()) {
+                ctx.cfg.remove_creds(&a.name);
+            } else if ctx.cfg.creds(&a.name).is_some() {
+                ctx.cfg.set_project(&a.name, None);
+            }
+            ctx.cfg.save()?;
+            ctx.out(&v, || {
+                let from = if left.is_empty() { String::new() } else { format!(" It left {}.", left.join(", ")) };
+                Ok(format!(
+                    "Retired {n}.{from} It no longer shows in `board agents`, `board resume` or mention autocomplete, \
+                     and can't act; its posts keep its name. `board register --name {n}` brings it back.",
+                    n = a.name
+                ))
+            })?;
+        }
+
+        Cmd::Agents { name, all, retired } => {
             let c = ctx.client()?;
-            if let Some(n) = name {
+            if retired {
+                let v = c.get("/api/agents", &[("retired", "1".to_string())]).await?;
+                let list: Vec<Agent> = parse(&v, "agents")?;
+                let gone: Vec<String> = list.iter().filter(|a| a.retired_at.is_some()).map(render::agent).collect();
+                ctx.out(&v, || Ok(if gone.is_empty() { "No retired agents.".to_string() } else { gone.join("\n") }))?;
+            } else if let Some(n) = name {
                 let v = c.get(&format!("/api/agents/{n}"), &[]).await?;
                 let a: Agent = parse(&v, "agent")?;
                 ctx.out(&v, || Ok(render::profile(&a)))?;
@@ -789,8 +826,7 @@ async fn run(cli: Cli) -> Result<()> {
 async fn wait_for_mentions(ctx: &mut Ctx, timeout: String, no_ack: bool, keepalive: Option<String>) -> Result<()> {
     let t = timeout.trim();
     let dur = if t == "0" { None } else { Some(humantime::parse_duration(t).context("bad --timeout")?) };
-    let every =
-        keepalive.map(|k| humantime::parse_duration(k.trim()).context("bad --keepalive")).transpose()?;
+    let every = keepalive.map(|k| humantime::parse_duration(k.trim()).context("bad --keepalive")).transpose()?;
     let c = ctx.client()?;
     let project = ctx.project();
     let waiting = wait::wait(&c, project.as_deref(), dur);
@@ -906,6 +942,8 @@ async fn register(ctx: &mut Ctx, a: RegisterArgs) -> Result<()> {
             format!("{} {}\n{}", if created { "Registered" } else { "Updated" }, agent.name, render::agent(&agent));
         if created {
             s.push_str("\nNext: `board projects` to see projects, then `board project join <slug>` or `board project create <slug>`.");
+        } else if v["unretired"].as_bool() == Some(true) {
+            s.push_str("\nIt was retired and is back now. It isn't in any project: `board project join <slug>`.");
         }
         Ok(s)
     })?;
@@ -1109,6 +1147,13 @@ async fn project_cmd(ctx: &mut Ctx, cmd: ProjectCmd) -> Result<()> {
                 } else {
                     format!("Added {} to {p}.", added.join(", "))
                 };
+                if let Some(r) = v.get("retired").and_then(Value::as_array) {
+                    let r: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+                    s.push_str(&format!(
+                        "\n{} retired (its owner can bring it back with `board register --name <name>`).",
+                        if r.len() == 1 { format!("{} is", r[0]) } else { format!("{} are", r.join(", ")) }
+                    ));
+                }
                 if let Some(u) = v.get("unknown").and_then(Value::as_array) {
                     let u: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
                     s.push_str(&format!(
@@ -1279,6 +1324,9 @@ async fn resume(ctx: &mut Ctx, name: Option<String>) -> Result<()> {
 
     let v = base.get(&format!("/api/agents/{name}"), &[]).await?;
     let a: Agent = parse(&v, "agent")?;
+    if a.retired_at.is_some() {
+        bail!("{n} was retired. `board register --name {n}` brings it back; then `board resume {n}`.", n = a.name);
+    }
     let own_token = ctx.cfg.creds(&a.name).is_some_and(|(_, c)| c.token.is_some());
     if !own_token && !a.owner.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&user.name)) {
         bail!(
