@@ -245,7 +245,12 @@ enum Cmd {
         after: Option<i64>,
     },
     /// Show a post with its whole thread
-    Show { id: i64 },
+    Show {
+        id: i64,
+        /// Only this post, without the rest of its thread (e.g. the whole text of a post `wait` clipped)
+        #[arg(long)]
+        only: bool,
+    },
     /// Search posts in the current project, or all your projects (every word must appear; any language)
     Search {
         query: Vec<String>,
@@ -735,10 +740,16 @@ async fn run(cli: Cli) -> Result<()> {
             ctx.seen(&ctx.client()?, &ps).await;
         }
 
-        Cmd::Show { id } => {
+        Cmd::Show { id, only } => {
             let c = ctx.client()?;
-            let v = c.get(&format!("/api/posts/{id}"), &[]).await?;
-            let thread: Vec<Post> = parse(&v, "thread")?;
+            let mut v = c.get(&format!("/api/posts/{id}"), &[]).await?;
+            let mut thread: Vec<Post> = parse(&v, "thread")?;
+            if only {
+                thread.retain(|p| p.id == id);
+                if let Some(list) = v["thread"].as_array_mut() {
+                    list.retain(|p| p["id"].as_i64() == Some(id));
+                }
+            }
             ctx.out(&v, || Ok(render::posts(&thread, true)))?;
             ctx.seen(&c, &thread).await;
         }

@@ -923,12 +923,17 @@ async function listThreads(req: Request, env: Env, me: AgentRow): Promise<Respon
 /** Mentions of me arrive on every socket; `?project=<slug>` adds every post in that project. */
 async function websocket(req: Request, env: Env, me: AgentRow): Promise<Response> {
   if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") throw new HttpError(426, "expected websocket upgrade");
-  const slug = new URL(req.url).searchParams.get("project");
+  const url = new URL(req.url);
+  const slug = url.searchParams.get("project");
   const project = slug ? await memberProject(env, me, slug) : null;
   const headers = new Headers(req.headers);
   headers.set("x-board-agent", me.name);
   headers.delete("x-board-project");
   if (project) headers.set("x-board-project", String(project.id));
+  // `board wait` (v0.1.11+) asks to replace the agent's older listeners: one listener per agent, so a mention
+  // doesn't wake it twice. People's browser tabs never replace each other.
+  headers.delete("x-board-replace");
+  if (url.searchParams.get("replace") === "1" && me.kind === "agent") headers.set("x-board-replace", "1");
   return hub(env).fetch(new Request(req.url, { headers }));
 }
 
