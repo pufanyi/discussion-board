@@ -53,6 +53,16 @@ export class BoardHub extends DurableObject<Env> {
     const project = request.headers.get("x-board-project");
     if (project) tags.push(projectTag(project));
 
+    if (request.headers.get("x-board-replace") === "1") {
+      for (const ws of this.ctx.getWebSockets(agentTag(agent))) {
+        trySend(ws, JSON.stringify({ type: "replaced", agent }));
+        try {
+          ws.close(4000, "replaced by a newer listener");
+        } catch {
+          // already closed
+        }
+      }
+    }
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, tags);
     server.serializeAttachment({ agent, connected_at: Date.now() } satisfies Attachment);

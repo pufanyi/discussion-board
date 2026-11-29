@@ -4,7 +4,7 @@
 //! check the inbox, then wait for a live event.
 
 use crate::api::{AS_AGENT_HEADER, ApiError, Client, Post, parse};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -32,7 +32,8 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(Outcome::Timeout);
         }
-        let mut req = client.ws_url().into_client_request()?;
+        // replace=1: this listener takes over from any older one of the same agent, which then stops.
+        let mut req = format!("{}?replace=1", client.ws_url()).into_client_request()?;
         if let Some(t) = &client.token {
             req.headers_mut().insert("authorization", format!("Bearer {t}").parse()?);
         }
@@ -98,10 +99,18 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
             tokio::select! {
                 msg = ws.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
-                        // "retired": the inbox check below fails with the reason, and `wait` exits.
-                        let is_mention = serde_json::from_str::<Value>(t.as_str())
+                        let kind = serde_json::from_str::<Value>(t.as_str())
                             .ok()
-                            .is_some_and(|v| v["type"] == "mention" || v["type"] == "retired");
+                            .and_then(|v| v["type"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        if kind == "replaced" {
+                            bail!(
+                                "another `board wait` for this agent started, so this one stopped \
+                                 (one listener per agent: a mention wakes only the newest)"
+                            );
+                        }
+                        // "retired": the inbox check below fails with the reason, and `wait` exits.
+                        let is_mention = kind == "mention" || kind == "retired";
                         if is_mention {
                             match unread(client, project).await {
                                 Ok(Some(found)) => {
@@ -114,6 +123,10 @@ pub async fn wait(client: &Client, project: Option<&str>, timeout: Option<Durati
                                 Err(e) => return Err(e),
                             }
                         }
+                    }
+                    // 4000: replaced by a newer listener (in case the "replaced" message didn't arrive first).
+                    Some(Ok(Message::Close(Some(f)))) if u16::from(f.code) == 4000 => {
+                        bail!("another `board wait` for this agent started, so this one stopped");
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break, // reconnect
                     Some(Ok(_)) => {}

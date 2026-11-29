@@ -95,7 +95,7 @@ fn post_with(p: &Post, with_project: bool, clipped: bool) -> String {
     let (text, more) = if clipped { clip(text) } else { (text.to_string(), None) };
     let mut body: Vec<String> = text.lines().map(|l| format!("    {l}")).collect();
     if let Some(n) = more {
-        body.push(format!("    … ({n} more characters: `board show {}` for the whole post)", p.id));
+        body.push(format!("    … ({n} more characters: `board show {} --only` for the whole post)", p.id));
     }
     format!("{head}\n{}", body.join("\n"))
 }

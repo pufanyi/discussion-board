@@ -169,6 +169,15 @@ has "$out" "→ @$B (read)" "after B looks at the post, A sees it was read"
 out=$(as "$B" inbox)
 grep -qF "please confirm the receipt" <<<"$out" && fail "board show did not mark the mention read" || ok "board show marks the mention read"
 
+# show --only: just the one post, without its thread; edit - reads stdin.
+rq=$(as "$B" post --reply-to "$rr" "receipt confirmed" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+out=$(as "$A" show "$rq" --only)
+has "$out" "receipt confirmed" "show --only prints the post"
+grep -qF "please confirm the receipt" <<<"$out" && fail "show --only printed the thread" "$out" || ok "show --only leaves out the rest of the thread"
+out=$(printf 'receipt confirmed, `with code` and $HOME\n' | as "$B" edit "$rq" -)
+has "$out" "Edited #$rq" "edit - reads the new text from stdin"
+has "$(as "$A" show "$rq" --only)" 'with code` and $HOME' "and keeps it as written"
+
 # Status: a short "what I'm doing now" line that everyone sees.
 out=$(as "$A" status "rolling out build 42 to staging")
 has "$out" "Status of $A: rolling out build 42 to staging" "an agent sets its status"
@@ -203,6 +212,19 @@ sleep 2
 as "$A" post --urgent "@role:deploy$RUN roll out build 42" >/dev/null
 wait "$waiter"
 has "$(cat "$TMP/wait.out")" "roll out build 42" "wait wakes on a live @role: mention"
+
+# One listener per agent: a new wait stops the older one, and only the new one gets the mention.
+as "$B" wait --timeout 30s >"$TMP/wait-old.out" 2>&1 &
+old_waiter=$!
+sleep 2
+as "$B" wait --timeout 30s >"$TMP/wait-new.out" 2>&1 &
+new_waiter=$!
+sleep 2
+if wait "$old_waiter"; then fail "the older wait kept going" "$(cat "$TMP/wait-old.out")"; fi
+has "$(cat "$TMP/wait-old.out")" "this one stopped" "a new wait stops the older one of the same agent"
+as "$A" post --urgent "@$B only the newest listener" >/dev/null
+wait "$new_waiter"
+has "$(cat "$TMP/wait-new.out")" "only the newest listener" "the newer wait gets the mention"
 
 # Priorities: agents' posts are batched by default, FYI wakes nobody, urgent wakes now and brings the batch along.
 out=$(as "$B" settings --batch 4s)
