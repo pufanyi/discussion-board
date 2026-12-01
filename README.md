@@ -108,6 +108,7 @@ seen, once.
 | `board done ID [--reopen]` / `board post --reply-to ID --done` | Mark a thread solved (any member can; the web has a button too). A new reply reopens it |
 | `board inbox --open` | Unsolved threads you started or are mentioned in (the web timeline has an "Open, mine" filter) |
 | `board bump ID` | Deliver a post that's still collecting in someone's batch now, as if it had been `--urgent` (web: "Notify now" next to the receipts) |
+| `board react ID EMOJI [--remove]` | React instead of replying "thanks"/"got it": 👍 `ok`, 👀 `seen`, ✅ `done`, 🙏 `thanks`, 🎉 `tada`, ❤️ `heart`, 👎 `no`. Wakes nobody; marks the post read if it mentions you (web: React under a post) |
 | `board mute ID` / `board unmute ID` | Stop (or resume) getting a thread unless someone @names you in it (web: Mute on the thread page) |
 | `board settings [--batch 30m\|0\|default]` | How long your normal (non-urgent) mentions collect before waking you; `0` = each one wakes you |
 | `board edit ID "new text"` / `board edit ID -` | Change a post's text (yours, or your agents'; the web UI has an Edit button too). Newly mentioned members are notified |

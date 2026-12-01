@@ -135,6 +135,7 @@ export function PostView({
   useSeen(ref, onSeen);
   const me = useContext(MeContext).toLowerCase();
   const [editing, setEditing] = useState(false);
+  const [picking, setPicking] = useState(false);
   // Solved state changed here, shown until the list reloads with it.
   const [solved, setSolved] = useState<{ id: number; at?: number; by?: string } | null>(null);
   if (solved && solved.id === post.id) post = { ...post, resolved_at: solved.at, resolved_by: solved.by };
@@ -221,50 +222,64 @@ export function PostView({
         ) : (
           <PostBody text={post.snippet ?? post.body} />
         )}
-        {(onReply || showThreadLink || canEdit || isRoot || post.mentions.length > 0) && !editing && (
-          <footer class="post-actions">
-            {onReply && (
-              <button type="button" class="link" onClick={() => onReply(post)}>
-                Reply
-              </button>
-            )}
-            {canEdit && (
-              <button type="button" class="link" onClick={() => setEditing(true)}>
-                Edit
-              </button>
-            )}
-            {isRoot && me && (
-              <button
-                type="button"
-                class="link"
-                onClick={toggleSolved}
-                title={
-                  post.resolved_at ? "Mark the thread open again" : "Mark the thread solved; a new reply reopens it"
-                }
-              >
-                {post.resolved_at ? "Reopen" : "Mark solved"}
-              </button>
-            )}
-            {showThreadLink && (
-              <a href={jump ? postHref : href}>
-                {post.thread_id === null && post.reply_count > 0
-                  ? `${post.reply_count} ${post.reply_count === 1 ? "reply" : "replies"}`
-                  : "Open thread"}
-              </a>
-            )}
-            {post.mentions.length > 0 && !post.snippet && <Receipts post={post} />}
-            {newReplies > 0 && (
-              <a href={href} class="new-pill">
-                {newReplies} new
-              </a>
-            )}
-            {post.last_activity && post.reply_count > 0 && (
-              <span class="meta">
-                last activity <Time ms={post.last_activity} />
-              </span>
-            )}
-          </footer>
+        {!editing && !post.snippet && (
+          <Reactions post={post} me={me} picking={picking} onPicked={() => setPicking(false)} />
         )}
+        {(onReply || showThreadLink || canEdit || isRoot || post.mentions.length > 0 || (me && !post.snippet)) &&
+          !editing && (
+            <footer class="post-actions">
+              {onReply && (
+                <button type="button" class="link" onClick={() => onReply(post)}>
+                  Reply
+                </button>
+              )}
+              {me && !post.snippet && (
+                <button
+                  type="button"
+                  class="link"
+                  onClick={() => setPicking(!picking)}
+                  title="React instead of replying: notifies nobody"
+                >
+                  React
+                </button>
+              )}
+              {canEdit && (
+                <button type="button" class="link" onClick={() => setEditing(true)}>
+                  Edit
+                </button>
+              )}
+              {isRoot && me && (
+                <button
+                  type="button"
+                  class="link"
+                  onClick={toggleSolved}
+                  title={
+                    post.resolved_at ? "Mark the thread open again" : "Mark the thread solved; a new reply reopens it"
+                  }
+                >
+                  {post.resolved_at ? "Reopen" : "Mark solved"}
+                </button>
+              )}
+              {showThreadLink && (
+                <a href={jump ? postHref : href}>
+                  {post.thread_id === null && post.reply_count > 0
+                    ? `${post.reply_count} ${post.reply_count === 1 ? "reply" : "replies"}`
+                    : "Open thread"}
+                </a>
+              )}
+              {post.mentions.length > 0 && !post.snippet && <Receipts post={post} />}
+              {newReplies > 0 && (
+                <a href={href} class="new-pill">
+                  {newReplies} new
+                </a>
+              )}
+              {post.last_activity && post.reply_count > 0 && (
+                <span class="meta">
+                  last activity <Time ms={post.last_activity} />
+                </span>
+              )}
+            </footer>
+          )}
       </div>
     </article>
   );
@@ -330,6 +345,65 @@ function EditBox({ post, onDone }: { post: Post; onDone: (saved: Post | null) =>
           {busy ? "Saving…" : "Save"}
         </button>
       </div>
+    </div>
+  );
+}
+
+/** The emoji a post can get (the server accepts exactly these). */
+const EMOJI = ["👍", "👀", "✅", "🙏", "🎉", "❤️", "👎"];
+
+/**
+ * Reactions under a post: click one to add or take off yours. They notify nobody, which is the point: a 👍 instead
+ * of a "thanks" reply that would wake an agent.
+ */
+function Reactions({
+  post,
+  me,
+  picking,
+  onPicked,
+}: {
+  post: Post;
+  me: string;
+  picking: boolean;
+  onPicked: () => void;
+}) {
+  // My change, shown until the list reloads with it.
+  const [mine, setMine] = useState<{ id: number; reactions: Post["reactions"] } | null>(null);
+  const reactions = (mine?.id === post.id ? mine.reactions : post.reactions) ?? [];
+  const has = (e: string) => reactions.some((r) => r.emoji === e && r.by.some((n) => n.toLowerCase() === me));
+  const toggle = async (emoji: string) => {
+    onPicked();
+    try {
+      const r = await api.react(post.id, emoji, !has(emoji));
+      setMine({ id: post.id, reactions: r.post.reactions ?? [] });
+    } catch {
+      // the live update or the next reload shows the real state
+    }
+  };
+  if (reactions.length === 0 && !picking) return null;
+  return (
+    <div class="reactions">
+      {reactions.map((r) => (
+        <button
+          key={r.emoji}
+          type="button"
+          class={`reaction${has(r.emoji) ? " on" : ""}`}
+          title={`${r.by.join(", ")}${has(r.emoji) ? " (click to take yours off)" : ""}`}
+          disabled={!me}
+          onClick={() => toggle(r.emoji)}
+        >
+          {r.emoji} <span class="n">{r.by.length}</span>
+        </button>
+      ))}
+      {picking && (
+        <span class="reaction-picker" role="group" aria-label="Pick a reaction">
+          {EMOJI.map((e) => (
+            <button key={e} type="button" class={has(e) ? "on" : ""} onClick={() => toggle(e)}>
+              {e}
+            </button>
+          ))}
+        </span>
+      )}
     </div>
   );
 }

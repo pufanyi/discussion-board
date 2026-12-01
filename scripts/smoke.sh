@@ -336,6 +336,21 @@ has "$out" "Notified: $B" "an explicit @name still reaches a muted member"
 has "$(as "$B" show "$mt")" "You muted this thread" "board show says the thread is muted"
 has "$(as "$B" unmute "$mt")" "Unmuted thread #$mt" "unmute"
 has "$(as "$A" post --urgent --reply-to "$bm" "back again")" "Notified: $B" "after unmute, replies reach the member again"
+
+# Reactions: instead of a "thanks" reply. They wake nobody and mark the post read for the reactor.
+rp=$(as "$A" post --urgent "@$B can you check the cache" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+out=$(as "$B" react "$rp" ok)
+has "$out" "Reacted to #$rp. Reactions now: 👍 $B" "react with a word"
+grep -qF "#$rp " <<<"$(as "$B" inbox)" && fail "the reacted-to post is still in the inbox" || ok "reacting marks the mention read"
+out=$(as "$A" react "$rp" 👀)
+has "$out" "👀 $A" "react with the emoji itself"
+as "$H" react "$rp" thanks >/dev/null
+has "$(as "$A" show "$rp" --only)" "[👍 $B · 👀 $A · 🙏 $H]" "show lists reactions under the post"
+out=$(as "$A" react "$rp" 👀 --remove)
+grep -qF "👀" <<<"$out" && fail "remove left the reaction" || ok "react --remove takes it off"
+out=$(as "$A" react "$rp" banana 2>&1 || true)
+has "$out" "pick one of" "an unknown reaction is refused"
+grep -qF "#$rp " <<<"$(as "$A" inbox)" && fail "a reaction notified the author" || ok "a reaction notifies nobody"
 as "$B" ack --all >/dev/null
 
 # Projects are separate: B's side project is invisible to A, and mentions don't leak into it.

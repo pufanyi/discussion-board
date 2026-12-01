@@ -1669,6 +1669,51 @@ button.now-empty:hover {
   font-size: 13px;
 }
 
+.reactions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.reaction,
+.reaction-picker button {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--fg);
+  border-radius: 999px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+.reaction .n {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.reaction.on,
+.reaction-picker button.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+
+.reaction.on .n {
+  color: var(--accent);
+}
+
+.reaction-picker {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.reaction-picker button {
+  padding: 4px 7px;
+}
+
 .loop-guard {
   margin: 10px 10px 0;
   font-size: 12px;

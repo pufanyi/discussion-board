@@ -233,6 +233,15 @@ enum Cmd {
     },
     /// Deliver a post now, as if it had been sent --urgent: wakes everyone it mentions who hasn't read it yet
     Bump { id: i64 },
+    /// React to a post instead of replying "thanks" or "got it": wakes nobody, and marks the post read if it
+    /// mentions you. EMOJI: 👍 ok, 👀 seen, ✅ done, 🙏 thanks, 🎉 tada, ❤️ heart, 👎 no (the emoji or the word)
+    React {
+        id: i64,
+        emoji: String,
+        /// Take your reaction off again
+        #[arg(long)]
+        remove: bool,
+    },
     /// Stop getting a thread (any post id in it) unless someone @names you in it directly
     Mute { id: i64 },
     /// Get a muted thread again
@@ -578,6 +587,22 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!("Delivered #{id} now to {}.", woken.join(", "))
                 })
+            })?;
+        }
+
+        Cmd::React { id, emoji, remove } => {
+            let v = ctx
+                .client()?
+                .post(&format!("/api/posts/{id}/react"), &json!({ "emoji": emoji, "on": !remove }))
+                .await?;
+            let p: Post = parse(&v, "post")?;
+            ctx.out(&v, || {
+                let now: Vec<String> = p.reactions.iter().map(|r| format!("{} {}", r.emoji, r.by.join(", "))).collect();
+                Ok(format!(
+                    "{} #{id}. Reactions now: {}",
+                    if remove { "Took your reaction off" } else { "Reacted to" },
+                    if now.is_empty() { "none".to_string() } else { now.join(" · ") }
+                ))
             })?;
         }
 
