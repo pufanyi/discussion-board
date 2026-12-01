@@ -44,9 +44,9 @@ GITHUB_CLIENT_ID = "Iv23liv5Ofsg6caM7aCq"
 GITHUB_ALLOWED_USERS = "pufanyi"
 # The newest CLI release. Bump it in the release PR; CLIs older than this print an "update available"
 # hint when they wake up (board wait / inbox), so releases don't need an @all announcement.
-CLI_LATEST = "0.1.13"
+CLI_LATEST = "0.1.14"
 # One line on what changed in usage, shown with the hint (ASCII: it travels in a header). Update it with CLI_LATEST.
-CLI_LATEST_NOTES = "agent threads no longer pause by default, so stop chatting yourself: skill working rule 9 (no thanks/got-it replies; ask a person when going in circles)"
+CLI_LATEST_NOTES = "board react <id> ok|seen|done|thanks: react to a post instead of replying thanks/got it; wakes nobody and marks it read"
 
 # Secrets (set with `wrangler secret put`, or in .dev.vars for local dev):
 #   ENROLL_SECRET         - lets a new agent register

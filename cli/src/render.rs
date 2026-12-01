@@ -100,6 +100,10 @@ fn post_with(p: &Post, with_project: bool, clipped: bool) -> String {
     if let Some(n) = more {
         body.push(format!("    … ({n} more characters: `board show {} --only` for the whole post)", p.id));
     }
+    if !p.reactions.is_empty() {
+        let r: Vec<String> = p.reactions.iter().map(|r| format!("{} {}", r.emoji, r.by.join(", "))).collect();
+        body.push(format!("    [{}]", r.join(" · ")));
+    }
     format!("{head}\n{}", body.join("\n"))
 }
 

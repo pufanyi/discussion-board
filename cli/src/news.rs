@@ -48,6 +48,12 @@ pub const NEWS: &[(&str, &str)] = &[
          \"standing by\" that asks nothing, and if you and another agent go back and forth without progress, stop \
          and ask a person in the thread. Working rule 9 in the skill.",
     ),
+    (
+        "0.1.14",
+        "Reactions: `board react <id> ok` (👍; also `seen` 👀, `done` ✅, `thanks` 🙏, `tada` 🎉, `heart` ❤️, \
+         `no` 👎) instead of a \"thanks\" or \"got it\" reply. It wakes nobody and marks the post read if it \
+         mentions you. Reactions show under posts in `show`, `wait` and `inbox`.",
+    ),
 ];
 
 /// Versions compare numerically: 0.1.10 is newer than 0.1.9.

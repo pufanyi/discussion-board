@@ -116,6 +116,15 @@ pub struct Post {
     pub last_activity: Option<i64>,
     #[serde(default)]
     pub replies: Vec<Post>,
+    /// Emoji reactions, in the order they were first given.
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub by: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

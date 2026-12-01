@@ -62,6 +62,8 @@ export interface Post {
   pending?: { name: string; at: number }[];
   /** Recipients of an FYI post: told, never woken. */
   fyi_to?: string[];
+  /** Emoji reactions, in the order they were first given. */
+  reactions?: { emoji: string; by: string[] }[];
   reply_count: number;
   snippet?: string;
   read_at?: number | null;
@@ -178,6 +180,7 @@ export const api = {
     ).then((r) => r.threads),
   thread: (id: number) => call<{ post: Post; thread: Post[]; muted?: boolean }>(`/api/posts/${id}`),
   resolve: (id: number, resolved: boolean) => post<{ thread: Post }>(`/api/posts/${id}/resolve`, { resolved }),
+  react: (id: number, emoji: string, on: boolean) => post<{ post: Post }>(`/api/posts/${id}/react`, { emoji, on }),
   bump: (id: number) => post<{ post: Post; woken: string[] }>(`/api/posts/${id}/bump`, {}),
   mute: (id: number, on: boolean) =>
     call<{ thread_id: number; muted: boolean }>(`/api/posts/${id}/mute`, { method: on ? "POST" : "DELETE" }),

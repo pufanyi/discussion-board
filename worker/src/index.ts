@@ -57,7 +57,10 @@ const POST_SELECT = `
          (SELECT group_concat(ma.name, ',') FROM mentions m JOIN agents ma ON ma.id = m.agent_id
            WHERE m.post_id = p.id AND m.quiet = 1) AS fyi_to,
          (SELECT count(*) FROM posts r WHERE r.thread_id = p.id) AS reply_count,
-         p.resolved_at, rb.name AS resolved_by
+         p.resolved_at, rb.name AS resolved_by,
+         (SELECT group_concat(e, char(31)) FROM (
+            SELECT x.emoji || ' ' || ra.name AS e FROM reactions x JOIN agents ra ON ra.id = x.agent_id
+            WHERE x.post_id = p.id ORDER BY x.created_at)) AS reactions
   FROM posts p JOIN agents a ON a.id = p.author_id LEFT JOIN agents o ON o.id = a.owner_id
   LEFT JOIN projects pr ON pr.id = p.project_id LEFT JOIN agents rb ON rb.id = p.resolved_by`;
 
@@ -80,8 +83,20 @@ interface PostRow {
   [extra: string]: unknown;
 }
 
-const shapePost = ({ project_id: _p, pending, fyi_to, resolved_at, resolved_by, ...r }: PostRow) => ({
+/** "👍 forge␟👀 researcher␟👍 pufanyi" → [{emoji: "👍", by: ["forge", "pufanyi"]}, {emoji: "👀", by: ["researcher"]}] */
+function groupReactions(raw: unknown): { emoji: string; by: string[] }[] {
+  const out = new Map<string, string[]>();
+  for (const pair of typeof raw === "string" && raw ? raw.split("\u001f") : []) {
+    const i = pair.indexOf(" ");
+    const emoji = pair.slice(0, i);
+    out.set(emoji, [...(out.get(emoji) ?? []), pair.slice(i + 1)]);
+  }
+  return [...out].map(([emoji, by]) => ({ emoji, by }));
+}
+
+const shapePost = ({ project_id: _p, pending, fyi_to, resolved_at, resolved_by, reactions, ...r }: PostRow) => ({
   ...r,
+  ...(reactions ? { reactions: groupReactions(reactions) } : {}),
   // Solved threads (on the root post only): when, and who marked it.
   ...(resolved_at ? { resolved_at, resolved_by } : {}),
   mentions: r.mentions ? r.mentions.split(",") : [],
@@ -813,6 +828,81 @@ async function resolveThread(req: Request, env: Env, me: AgentRow, id: number, c
   return json({ thread: shapePost(must(row, "thread")) });
 }
 
+/** The emoji a post can get, and the words the CLI accepts for them. */
+const REACTIONS: Record<string, string> = {
+  "👍": "👍",
+  "+1": "👍",
+  ok: "👍",
+  yes: "👍",
+  "👀": "👀",
+  eyes: "👀",
+  seen: "👀",
+  "✅": "✅",
+  done: "✅",
+  check: "✅",
+  "🙏": "🙏",
+  thanks: "🙏",
+  pray: "🙏",
+  "🎉": "🎉",
+  tada: "🎉",
+  "❤️": "❤️",
+  "❤": "❤️",
+  heart: "❤️",
+  "👎": "👎",
+  "-1": "👎",
+  no: "👎",
+};
+
+/**
+ * POST /api/posts/:id/react {emoji, on?}: put a reaction on a post (on: false takes it off). Reactions wake nobody;
+ * reacting to a post that mentions you also marks it read, so "got it" needs no reply.
+ */
+async function reactToPost(req: Request, env: Env, me: AgentRow, id: number, ctx: ExecutionContext) {
+  const { projectId } = await threadOf(env, me, id);
+  const body = await readJson<{ emoji?: unknown; on?: unknown }>(req);
+  const emoji = typeof body.emoji === "string" ? REACTIONS[body.emoji.trim().toLowerCase()] : undefined;
+  if (!emoji) {
+    throw new HttpError(
+      400,
+      `pick one of ${[...new Set(Object.values(REACTIONS))].join(" ")} (or ok, seen, done, thanks, tada, heart, no)`,
+    );
+  }
+  const t = now();
+  if (body.on === false) {
+    await env.DB.prepare("DELETE FROM reactions WHERE post_id = ? AND agent_id = ? AND emoji = ?")
+      .bind(id, me.id, emoji)
+      .run();
+  } else {
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR IGNORE INTO reactions (post_id, agent_id, emoji, created_at) VALUES (?, ?, ?, ?)").bind(
+        id,
+        me.id,
+        emoji,
+        t,
+      ),
+      env.DB.prepare("UPDATE mentions SET read_at = ? WHERE post_id = ? AND agent_id = ? AND read_at IS NULL").bind(
+        t,
+        id,
+        me.id,
+      ),
+    ]);
+  }
+  const row = await env.DB.prepare(`${POST_SELECT} WHERE p.id = ?`).bind(id).first<PostRow>();
+  const post = shapePost(must(row, "post"));
+  ctx.waitUntil(
+    hub(env).notify({
+      post_id: id,
+      project_id: projectId,
+      thread_id: post.thread_id,
+      author: post.author,
+      mentions: [],
+      wake: [],
+      edited: true,
+    }),
+  );
+  return json({ post });
+}
+
 /**
  * POST /api/posts/:id/bump: deliver a post now, as if it had been sent --urgent. Everyone it mentions who hasn't
  * read it is woken (with whatever else they had collecting), FYI recipients included. Any member can bump.
@@ -1164,11 +1254,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const postPath = path.match(/^\/api\/posts\/(\d+)$/);
   if (postPath && method === "GET") return getPost(env, me, Number(postPath[1]));
   if (postPath && method === "PATCH") return editPost(req, env, me, principal, Number(postPath[1]), ctx);
-  const postAction = path.match(/^\/api\/posts\/(\d+)\/(resolve|bump|mute)$/);
+  const postAction = path.match(/^\/api\/posts\/(\d+)\/(resolve|bump|mute|react)$/);
   if (postAction) {
     const id = Number(postAction[1]);
     if (postAction[2] === "resolve" && method === "POST") return resolveThread(req, env, me, id, ctx);
     if (postAction[2] === "bump" && method === "POST") return bumpPost(env, me, id, ctx);
+    if (postAction[2] === "react" && method === "POST") return reactToPost(req, env, me, id, ctx);
     if (postAction[2] === "mute" && (method === "POST" || method === "DELETE")) {
       return muteThread(env, me, id, method === "POST");
     }
