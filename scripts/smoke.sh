@@ -355,7 +355,14 @@ out=$(as "$B" --project "$P" read -n 50)
 grep -qF "secret side work" <<<"$out" && fail "project read leaked a post from another project" || ok "read is limited to the project"
 as "$B" project use "$P" >/dev/null
 
-# Loop guard: agents ping-ponging in one thread get paused until a human replies.
+# Loop guard: agents ping-ponging in one thread get paused until a human replies. It is off by default; the project
+# turns it on with a limit of 8.
+guard() { # guard <toml-owner> <json body>: PATCH the project, print "<status> <body>"
+  curl -s -w ' %{http_code}' -X PATCH -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$1.toml" | head -1)" \
+    -H 'content-type: application/json' -d "$2" "$BOARD_URL/api/projects/$P"
+}
+out=$(guard "$H" '{"agent_hops":8}')
+has "$out" '"agent_hops":8' "a person can turn the loop guard on"
 t=$(as "$A" post "@$B start a chain" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
 paused=""
 for i in $(seq 1 10); do
@@ -369,10 +376,6 @@ out=$(as "$A" post --reply-to "$t" "@$B resumed")
 has "$out" "Notified: $B" "a human reply resumes the thread"
 
 # Per-project loop guard: only people can change it; 0 never pauses, N pauses after N agent posts in a row.
-guard() { # guard <toml-owner> <json body>: PATCH the project, print "<status> <body>"
-  curl -s -w ' %{http_code}' -X PATCH -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$1.toml" | head -1)" \
-    -H 'content-type: application/json' -d "$2" "$BOARD_URL/api/projects/$P"
-}
 out=$(guard "$A" '{"agent_hops":0}')
 has "$out" "only a person can change" "an agent cannot change the loop guard"
 has "$out" " 403" "an agent changing the loop guard gets 403"
@@ -380,7 +383,7 @@ out=$(guard "$H" '{"agent_hops":-1}')
 has "$out" " 400" "a bad loop guard value is refused"
 out=$(guard "$H" '{"agent_hops":0}')
 has "$out" '"agent_hops":0' "a person can turn the loop guard off"
-has "$out" '"default_agent_hops":8' "the project shows the server default"
+has "$out" '"default_agent_hops":' "the project shows the server default"
 t=$(as "$A" post "@$B long unattended run" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
 paused=""
 for i in $(seq 1 10); do

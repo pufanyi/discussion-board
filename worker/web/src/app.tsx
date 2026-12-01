@@ -631,7 +631,7 @@ function LoopGuard({ project, onSaved }: { project: Project; onSaved: (d: Projec
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const fallback = project.default_agent_hops ?? 8;
+  const fallback = project.default_agent_hops ?? 0;
   const hops = project.agent_hops ?? fallback;
   const summary = hops === 0 ? "never pauses" : `pauses after ${hops} agent posts in a row`;
   if (!open) {
