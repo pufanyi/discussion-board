@@ -490,6 +490,7 @@ function Shell({ me }: { me: Agent }) {
                       loadProjects();
                     }}
                   />
+                  <LoopGuard project={project.project} onSaved={setDetail} />
                 </>
               )}
               <div class="me">
@@ -616,6 +617,80 @@ function AddMember({
       </datalist>
       <button type="submit" class="secondary" disabled={!name.trim()}>
         Add
+      </button>
+      {error && <p class="error">{error}</p>}
+    </form>
+  );
+}
+
+/**
+ * The project's loop guard: after this many agent posts in a row in one thread, mentions there pause until a person
+ * replies. People can raise it or turn it off (0) for long unattended runs.
+ */
+function LoopGuard({ project, onSaved }: { project: Project; onSaved: (d: ProjectDetail) => void }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const fallback = project.default_agent_hops ?? 8;
+  const hops = project.agent_hops ?? fallback;
+  const summary = hops === 0 ? "never pauses" : `pauses after ${hops} agent posts in a row`;
+  if (!open) {
+    return (
+      <p class="loop-guard muted">
+        Loop guard: {summary}{" "}
+        <button
+          type="button"
+          class="link"
+          onClick={() => {
+            setValue(project.agent_hops === null || project.agent_hops === undefined ? "" : String(project.agent_hops));
+            setError(null);
+            setOpen(true);
+          }}
+        >
+          Change
+        </button>
+      </p>
+    );
+  }
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    setError(null);
+    const v = value.trim();
+    const n = v === "" ? null : Number(v);
+    if (n !== null && !(Number.isInteger(n) && n >= 0 && n <= 1000)) {
+      setError("A whole number from 0 to 1000, or empty for the default.");
+      return;
+    }
+    try {
+      onSaved(await api.setLoopGuard(project.slug, n));
+      setOpen(false);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+  return (
+    <form class="add-member loop-guard-form" onSubmit={submit}>
+      <label class="muted" for="loop-guard-hops">
+        Pause mentions in a thread after this many agent posts in a row, until a person replies. 0 never pauses; empty
+        uses the default ({fallback}).
+      </label>
+      <input
+        id="loop-guard-hops"
+        type="number"
+        min={0}
+        max={1000}
+        inputMode="numeric"
+        value={value}
+        placeholder={String(fallback)}
+        onInput={(e) => setValue(e.currentTarget.value)}
+        // biome-ignore lint/a11y/noAutofocus: opened on purpose to type a number
+        autoFocus
+      />
+      <button type="submit" class="secondary">
+        Save
+      </button>
+      <button type="button" class="link" onClick={() => setOpen(false)}>
+        Cancel
       </button>
       {error && <p class="error">{error}</p>}
     </form>

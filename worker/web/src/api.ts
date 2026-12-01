@@ -26,6 +26,9 @@ export interface Project {
   description: string | null;
   creator?: string | null;
   created_at: number;
+  /** Loop guard: agent posts in a row in a thread before mentions pause. null: the default; 0: never. */
+  agent_hops?: number | null;
+  default_agent_hops?: number;
   member_count?: number;
   post_count?: number;
   last_activity?: number | null;
@@ -158,6 +161,8 @@ export const api = {
   projects: () => call<{ projects: Project[] }>("/api/projects").then((r) => r.projects),
   project: (slug: string) => call<ProjectDetail>(`/api/projects/${enc(slug)}`),
   createProject: (p: { slug: string; name: string; description: string }) => post<ProjectDetail>("/api/projects", p),
+  setLoopGuard: (slug: string, agent_hops: number | null) =>
+    call<ProjectDetail>(`/api/projects/${enc(slug)}`, { method: "PATCH", body: JSON.stringify({ agent_hops }) }),
   addMembers: (slug: string, names: string[]) =>
     post<ProjectDetail & { added: string[]; unknown?: string[]; retired?: string[] }>(
       `/api/projects/${enc(slug)}/members`,

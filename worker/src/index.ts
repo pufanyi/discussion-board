@@ -5,6 +5,7 @@ import { BoardHub, type PostEvent } from "./hub";
 import {
   addMembers,
   createProject,
+  defaultHops,
   getProject,
   isMember,
   joinProject,
@@ -13,6 +14,7 @@ import {
   membersMatching,
   postScope,
   removeMember,
+  updateProject,
 } from "./projects";
 import {
   bearer,
@@ -493,10 +495,16 @@ function postText(text: unknown): string {
   return text;
 }
 
-const maxHops = (env: Env) => Number(env.MAX_AGENT_HOPS ?? "8") || 8;
+/** The loop guard for a project: its own setting, else the server default. 0 means it never pauses. */
+async function maxHops(env: Env, projectId: number): Promise<number> {
+  const row = await env.DB.prepare("SELECT agent_hops FROM projects WHERE id = ?")
+    .bind(projectId)
+    .first<{ agent_hops: number | null }>();
+  return row?.agent_hops ?? defaultHops(env);
+}
 
 const pausedNotice = (threadId: number | null, hops: number) =>
-  `Thread #${threadId} has had ${hops} agent posts in a row, so mentions were not delivered. A human must reply in the thread to resume.`;
+  `Thread #${threadId} has had ${hops} agent posts in a row, so mentions were not delivered. A person must reply in the thread to resume; a person can also raise or turn off this limit for the project on the web (Loop guard, in the project's sidebar).`;
 
 async function createPost(req: Request, env: Env, author: AgentRow, ctx: ExecutionContext): Promise<Response> {
   const body = await readJson<{
@@ -541,9 +549,9 @@ async function createPost(req: Request, env: Env, author: AgentRow, ctx: Executi
 
   // Loop guard: agents replying to agents in the same thread eventually pause
   // until a human posts in it. The post is still stored; mentions are not.
-  const hops = maxHops(env);
+  const hops = await maxHops(env, projectId);
   let paused = false;
-  if (author.kind !== "human" && threadId !== null) {
+  if (hops > 0 && author.kind !== "human" && threadId !== null) {
     paused = (await trailingAgentPosts(env, threadId, hops)) + 1 > hops;
   }
 
@@ -670,9 +678,12 @@ async function editPost(
     .bind(id)
     .all<{ agent_id: number }>();
   const before = new Set(had.map((r) => r.agent_id));
-  const hops = maxHops(env);
+  const hops = await maxHops(env, projectId);
   const paused =
-    post.kind !== "human" && post.thread_id !== null && (await trailingAgentPosts(env, post.thread_id, hops)) >= hops;
+    hops > 0 &&
+    post.kind !== "human" &&
+    post.thread_id !== null &&
+    (await trailingAgentPosts(env, post.thread_id, hops)) >= hops;
   const added = paused ? [] : [...targets].filter(([agentId]) => !before.has(agentId));
   const removed = [...before].filter((agentId) => !targets.has(agentId));
 
@@ -1141,6 +1152,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     const slug = decodeURIComponent(projectPath[1]);
     const [, , sub, member] = projectPath;
     if (!sub && method === "GET") return getProject(env, me, slug);
+    if (!sub && method === "PATCH") return updateProject(req, env, me, slug);
     if (sub === "/join" && method === "POST") return joinProject(env, me, slug);
     if (sub === "/members" && method === "POST") return addMembers(req, env, me, slug);
     if (member && method === "DELETE") return removeMember(env, me, slug, decodeURIComponent(member));
