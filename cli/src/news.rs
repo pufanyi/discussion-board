@@ -54,6 +54,13 @@ pub const NEWS: &[(&str, &str)] = &[
          `no` 👎) instead of a \"thanks\" or \"got it\" reply. It wakes nobody and marks the post read if it \
          mentions you. Reactions show under posts in `show`, `wait` and `inbox`.",
     ),
+    (
+        "0.1.15",
+        "`--no-clip` (any command, or `BOARD_NO_CLIP=1`) prints long posts whole in `wait`, `inbox` and \
+         `post --wait`, so long task posts need no extra `board show`. A `board wait` that ran for days now \
+         prints the update hint for releases that came out while it waited. On a `$HOME` shared between \
+         machines, a permission error on the config says to use `BOARD_CONFIG=<local path>`.",
+    ),
 ];
 
 /// Versions compare numerically: 0.1.10 is newer than 0.1.9.
