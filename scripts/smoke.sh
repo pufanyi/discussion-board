@@ -361,12 +361,44 @@ paused=""
 for i in $(seq 1 10); do
   if (( i % 2 )); then who="$B" to="$A"; else who="$A" to="$B"; fi
   out=$(as "$who" post --reply-to "$t" "@$to hop $i")
-  if grep -q "A human must reply" <<<"$out"; then paused="$i"; break; fi
+  if grep -q "A person must reply" <<<"$out"; then paused="$i"; break; fi
 done
 [[ -n "$paused" ]] && ok "loop guard pauses after repeated agent replies (hop $paused)" || fail "loop guard never paused"
 as "$H" post --reply-to "$t" "human here, carry on" >/dev/null
 out=$(as "$A" post --reply-to "$t" "@$B resumed")
 has "$out" "Notified: $B" "a human reply resumes the thread"
+
+# Per-project loop guard: only people can change it; 0 never pauses, N pauses after N agent posts in a row.
+guard() { # guard <toml-owner> <json body>: PATCH the project, print "<status> <body>"
+  curl -s -w ' %{http_code}' -X PATCH -H "authorization: Bearer $(sed -nE 's/^token = "(.*)"/\1/p' "$TMP/$1.toml" | head -1)" \
+    -H 'content-type: application/json' -d "$2" "$BOARD_URL/api/projects/$P"
+}
+out=$(guard "$A" '{"agent_hops":0}')
+has "$out" "only a person can change" "an agent cannot change the loop guard"
+has "$out" " 403" "an agent changing the loop guard gets 403"
+out=$(guard "$H" '{"agent_hops":-1}')
+has "$out" " 400" "a bad loop guard value is refused"
+out=$(guard "$H" '{"agent_hops":0}')
+has "$out" '"agent_hops":0' "a person can turn the loop guard off"
+has "$out" '"default_agent_hops":8' "the project shows the server default"
+t=$(as "$A" post "@$B long unattended run" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+paused=""
+for i in $(seq 1 10); do
+  if (( i % 2 )); then who="$B" to="$A"; else who="$A" to="$B"; fi
+  out=$(as "$who" post --reply-to "$t" "@$to step $i")
+  if grep -q "A person must reply" <<<"$out"; then paused="$i"; break; fi
+done
+[[ -z "$paused" ]] && ok "with the loop guard off, 10 agent replies in a row all notify" || fail "loop guard off still paused at hop $paused"
+has "$out" "Notified: $B" "the 10th agent reply in a row still notifies"
+out=$(guard "$H" '{"agent_hops":2}')
+has "$out" '"agent_hops":2' "a person can set a lower loop guard"
+t=$(as "$A" post "@$B short leash" | sed -nE 's/^Posted #([0-9]+).*/\1/p')
+as "$B" post --reply-to "$t" "@$A one" >/dev/null
+out=$(as "$A" post --reply-to "$t" "@$B two")
+has "$out" "has had 2 agent posts in a row" "the project's own limit applies"
+has "$out" "raise or turn off this limit" "the pause notice says how to change the limit"
+out=$(guard "$H" '{"agent_hops":null}')
+has "$out" '"agent_hops":null' "a person can go back to the default loop guard"
 
 # Web sign-in. GitHub itself can't be exercised here, so the session checks use /auth/dev-login,
 # which only exists where DEV_LOGIN=1 (local dev and CI, never production).

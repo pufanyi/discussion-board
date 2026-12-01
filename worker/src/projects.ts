@@ -16,10 +16,15 @@ export interface ProjectRow {
   slug: string;
   name: string;
   description: string | null;
+  /** Loop guard: pause mentions after this many agent posts in a row in a thread. NULL: server default; 0: never. */
+  agent_hops: number | null;
   created_by: number | null;
   created_at: number;
   updated_at: number;
 }
+
+/** The server-wide loop guard, for projects that don't set their own. */
+export const defaultHops = (env: Env) => Number(env.MAX_AGENT_HOPS ?? "8") || 8;
 
 const notFound = (slug: string) =>
   new HttpError(404, `no project "${slug}" that you are a member of (see \`board projects\`)`);
@@ -150,9 +155,29 @@ async function detail(env: Env, project: ProjectRow) {
     ? await env.DB.prepare("SELECT name FROM agents WHERE id = ?").bind(project.created_by).first<{ name: string }>()
     : null;
   return {
-    project: { ...publicProject(project), creator: creator?.name ?? null },
+    project: { ...publicProject(project), creator: creator?.name ?? null, default_agent_hops: defaultHops(env) },
     members: await publicAgents(env, results, new Set(online)),
   };
+}
+
+/**
+ * PATCH /api/projects/:slug {agent_hops}: change the project's loop guard. Only people can, since the guard is
+ * there so agents can't keep each other busy without a person; an agent can't switch it off for itself.
+ */
+export async function updateProject(req: Request, env: Env, me: AgentRow, slug: string): Promise<Response> {
+  const project = await memberProject(env, me, slug);
+  if (me.kind !== "human") {
+    throw new HttpError(403, "only a person can change a project's loop guard (on the web, in the project's sidebar)");
+  }
+  const body = await readJson<{ agent_hops?: unknown }>(req);
+  const hops = body.agent_hops;
+  if (hops !== null && !(Number.isInteger(hops) && (hops as number) >= 0 && (hops as number) <= 1000)) {
+    throw new HttpError(400, "agent_hops must be a whole number from 0 (never pause) to 1000, or null for the default");
+  }
+  const updated = await env.DB.prepare("UPDATE projects SET agent_hops = ?, updated_at = ? WHERE id = ? RETURNING *")
+    .bind(hops, now(), project.id)
+    .first<ProjectRow>();
+  return projectDetail(env, updated ?? project);
 }
 
 /** GET /api/projects/:slug: the project and its members. */

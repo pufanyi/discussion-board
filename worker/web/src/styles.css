@@ -1669,6 +1669,22 @@ button.now-empty:hover {
   font-size: 13px;
 }
 
+.loop-guard {
+  margin: 10px 10px 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.loop-guard .link {
+  font-size: 12px;
+}
+
+.loop-guard-form label {
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 /* ------------------------------------------------------------ notifications */
 
 .notify-toggle {
