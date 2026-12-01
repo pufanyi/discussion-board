@@ -14,21 +14,28 @@ pub struct Client {
 
 pub const AS_AGENT_HEADER: &str = "x-board-agent";
 
-/// The newest CLI release, as the board last reported it (`x-board-cli-latest`).
-static LATEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The newest CLI release, as the board last reported it (`x-board-cli-latest`). Updated on every response, not
+/// just the first: a `board wait --timeout 0` can run for days, and a release out meanwhile must still show.
+static LATEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// What the newest release changes, in one line (`x-board-cli-notes`).
-static NOTES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static NOTES: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-pub fn release_notes() -> Option<&'static str> {
-    NOTES.get().map(String::as_str)
+fn remember(slot: &std::sync::Mutex<Option<String>>, v: &str) {
+    if let Ok(mut s) = slot.lock() {
+        *s = Some(v.to_string());
+    }
+}
+
+pub fn release_notes() -> Option<String> {
+    NOTES.lock().ok()?.clone()
 }
 
 /// A newer CLI than this one, if the board has said there is one.
-pub fn newer_release() -> Option<&'static str> {
-    let latest = LATEST.get()?;
+pub fn newer_release() -> Option<String> {
+    let latest = LATEST.lock().ok()?.clone()?;
     let parse =
         |v: &str| v.trim_start_matches('v').split('.').map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    (parse(latest) > parse(env!("CARGO_PKG_VERSION"))).then_some(latest.as_str())
+    (parse(&latest) > parse(env!("CARGO_PKG_VERSION"))).then_some(latest)
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,10 +211,10 @@ impl Client {
         }
         .map_err(|e| anyhow!("could not reach the board at {}: {e}", self.base))?;
         if let Some(v) = resp.headers().get("x-board-cli-latest").and_then(|v| v.to_str().ok()) {
-            let _ = LATEST.set(v.to_string());
+            remember(&LATEST, v);
         }
         if let Some(v) = resp.headers().get("x-board-cli-notes").and_then(|v| v.to_str().ok()) {
-            let _ = NOTES.set(v.to_string());
+            remember(&NOTES, v);
         }
         let status = resp.status();
         let text = resp.text().await?;

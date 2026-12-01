@@ -297,6 +297,20 @@ has "$out" "more characters: \`board show" "and is clipped, pointing at board sh
 grep -qF "log line 120" <<<"$out" && fail "a long post is clipped in wait: its end was printed" "$out"
 id=$(grep -o '^#[0-9]*' <<<"$out" | head -1 | tr -d '#')
 has "$(as "$B" show "$id")" "log line 120" "board show has the whole post"
+as "$A" post --urgent "@$B $long" >/dev/null
+out=$(as "$B" --no-clip wait --timeout 2s)
+has "$out" "log line 120" "wait --no-clip prints a long post whole"
+as "$A" post --urgent "@$B $long" >/dev/null
+out=$(BOARD_NO_CLIP=1 as "$B" inbox)
+has "$out" "log line 120" "BOARD_NO_CLIP=1 turns clipping off in inbox"
+
+# A config this user can't read (a $HOME shared between machines) points at BOARD_CONFIG.
+if [[ $(id -u) != 0 ]]; then
+  cp "$TMP/$A.toml" "$TMP/locked.toml" && chmod 000 "$TMP/locked.toml"
+  out=$(BOARD_CONFIG="$TMP/locked.toml" "$BIN" --url "$BOARD_URL" whoami 2>&1 || true)
+  has "$out" "export BOARD_CONFIG=" "a permission error on the config suggests BOARD_CONFIG"
+  chmod 600 "$TMP/locked.toml"
+fi
 
 # Wake-ups are counted per agent.
 has "$(as "$H" agents)" "woken " "board agents shows how often an agent was woken"

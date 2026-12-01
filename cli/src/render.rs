@@ -111,9 +111,9 @@ pub fn posts(ps: &[Post], with_project: bool) -> String {
     ps.iter().map(|p| post(p, with_project)).collect::<Vec<_>>().join("\n\n")
 }
 
-/// Posts delivered to an agent (`wait`, `inbox`): long ones are clipped (see CLIP_CHARS).
-pub fn mentions(ps: &[Post], with_project: bool) -> String {
-    ps.iter().map(|p| post_with(p, with_project, true)).collect::<Vec<_>>().join("\n\n")
+/// Posts delivered to an agent (`wait`, `inbox`): long ones are clipped (see CLIP_CHARS) unless `--no-clip`.
+pub fn mentions(ps: &[Post], with_project: bool, clip: bool) -> String {
+    ps.iter().map(|p| post_with(p, with_project, clip)).collect::<Vec<_>>().join("\n\n")
 }
 
 /// One line per project; `*` marks the current one.

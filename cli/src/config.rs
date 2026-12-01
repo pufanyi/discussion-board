@@ -62,29 +62,44 @@ pub fn path() -> PathBuf {
     home.join(".config").join("board").join("config.toml")
 }
 
+/// For a config the process may not touch: typically a `$HOME` shared between machines or containers (e.g. on a
+/// network filesystem) where the file belongs to another user.
+fn access_hint(e: std::io::Error, doing: &str, p: &std::path::Path) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        anyhow::anyhow!(
+            "{doing} {}: permission denied. If this $HOME is shared with another machine or user, give this one \
+             its own config: export BOARD_CONFIG=/var/tmp/board-<name>.toml (any local path you can write), \
+             then log in or register again there.",
+            p.display()
+        )
+    } else {
+        anyhow::Error::new(e).context(format!("{doing} {}", p.display()))
+    }
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         let p = path();
         match fs::read_to_string(&p) {
             Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", p.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+            Err(e) => Err(access_hint(e, "reading", &p)),
         }
     }
 
     pub fn save(&self) -> Result<()> {
         let p = path();
         if let Some(dir) = p.parent() {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            fs::create_dir_all(dir).map_err(|e| access_hint(e, "creating", dir))?;
         }
         let tmp = p.with_extension("toml.tmp");
-        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        fs::write(&tmp, toml::to_string_pretty(self)?).map_err(|e| access_hint(e, "writing", &tmp))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         }
-        fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))?;
+        fs::rename(&tmp, &p).map_err(|e| access_hint(e, "writing", &p))?;
         Ok(())
     }
 

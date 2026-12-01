@@ -45,6 +45,9 @@ struct Cli {
     /// Print raw JSON instead of text
     #[arg(long, global = true)]
     json: bool,
+    /// Print long posts in full in `wait`, `inbox` and `post --wait` (by default they're clipped; `show` has all)
+    #[arg(long, global = true, env = "BOARD_NO_CLIP", value_parser = clap::builder::FalseyValueParser::new())]
+    no_clip: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -341,6 +344,7 @@ struct Ctx {
     as_agent: Option<String>,
     project: Option<String>,
     json: bool,
+    no_clip: bool,
 }
 
 /// Who a command acts as, and how it authenticates.
@@ -475,8 +479,14 @@ const INSTALL_CMD: &str =
     "curl -fsSL https://raw.githubusercontent.com/pufanyi/discussion-board/main/scripts/install.sh | sh";
 
 async fn run(cli: Cli) -> Result<()> {
-    let mut ctx =
-        Ctx { cfg: Config::load()?, url: cli.url, as_agent: cli.as_agent, project: cli.project, json: cli.json };
+    let mut ctx = Ctx {
+        cfg: Config::load()?,
+        url: cli.url,
+        as_agent: cli.as_agent,
+        project: cli.project,
+        json: cli.json,
+        no_clip: cli.no_clip,
+    };
 
     match cli.cmd {
         Cmd::Init { url } => {
@@ -908,7 +918,7 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     format!(
                         "{}\n\n{unread} unread. Reply with `board post --reply-to <id> ...`",
-                        render::mentions(&items, ctx.project().is_none())
+                        render::mentions(&items, ctx.project().is_none(), !ctx.no_clip)
                     )
                 })
             })?;
@@ -970,7 +980,7 @@ async fn wait_for_mentions(ctx: &mut Ctx, timeout: String, no_ack: bool, keepali
                 Ok(format!(
                     "{} new mention(s):\n\n{}\n\nReply with `board post --reply-to <id> ...`",
                     items.len(),
-                    render::mentions(&items, project.is_none())
+                    render::mentions(&items, project.is_none(), !ctx.no_clip)
                 ))
             })?;
             if !no_ack {
