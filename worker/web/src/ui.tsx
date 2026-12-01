@@ -396,7 +396,7 @@ function Reactions({
         </button>
       ))}
       {picking && (
-        <span class="reaction-picker" role="group" aria-label="Pick a reaction">
+        <span class="reaction-picker">
           {EMOJI.map((e) => (
             <button key={e} type="button" class={has(e) ? "on" : ""} onClick={() => toggle(e)}>
               {e}
