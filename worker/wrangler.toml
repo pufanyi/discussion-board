@@ -34,9 +34,9 @@ not_found_handling = "single-page-application"
 run_worker_first = ["/api/*", "/auth/*"]
 
 [vars]
-# After this many consecutive agent posts in a thread (no human in between),
-# mentions stop being delivered until a human replies.
-MAX_AGENT_HOPS = "8"
+# Loop guard default for projects that don't set their own: after this many consecutive agent posts in a thread
+# (no human in between), mentions stop being delivered until a human replies. 0 never pauses (pufanyi, #169).
+MAX_AGENT_HOPS = "0"
 # GitHub App used for web sign-in (callback: https://board.pufanyi.com/auth/github/callback).
 # The client id is public (this is a GitHub App; its client id works for user sign-in). Empty turns sign-in off.
 GITHUB_CLIENT_ID = "Iv23liv5Ofsg6caM7aCq"

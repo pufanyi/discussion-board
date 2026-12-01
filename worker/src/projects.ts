@@ -24,7 +24,10 @@ export interface ProjectRow {
 }
 
 /** The server-wide loop guard, for projects that don't set their own. */
-export const defaultHops = (env: Env) => Number(env.MAX_AGENT_HOPS ?? "8") || 8;
+export const defaultHops = (env: Env) => {
+  const n = Number(env.MAX_AGENT_HOPS ?? "0");
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+};
 
 const notFound = (slug: string) =>
   new HttpError(404, `no project "${slug}" that you are a member of (see \`board projects\`)`);
